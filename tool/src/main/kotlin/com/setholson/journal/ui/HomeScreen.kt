@@ -30,6 +30,7 @@ import com.setholson.journal.data.JournalPrompts
 import com.setholson.journal.data.JournalReminderScheduler
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.MeditationTimerController
+import com.setholson.journal.data.ReminderAlarmController
 import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.model.JournalEntry
 import com.setholson.journal.model.JournalMood
@@ -102,8 +103,8 @@ class HomeViewModel(
             appliedDefaultOledDark = true
             LightThemeController.setDarkTheme()
         }
-        // Clear any active LightOS standby asterisk once the user opens Journal
-        runCatching { lightContext.notifications.cancel() }
+        // Immediately silence any 30-second reminder chime/buzz when opening Journal
+        ReminderAlarmController.stopAlarm()
         refresh()
     }
 
@@ -137,7 +138,7 @@ class HomeViewModel(
 
 @InitialScreen
 class HomeScreen(
-    sealedActivity: SealedLightActivity,
+    private val sealedActivity: SealedLightActivity,
 ) : LightScreen<Unit, HomeViewModel>(sealedActivity) {
 
     private val repository = JournalRepository.getInstance(
@@ -155,7 +156,10 @@ class HomeScreen(
     override val viewModelClass: Class<HomeViewModel>
         get() = HomeViewModel::class.java
 
-    override fun createViewModel() = HomeViewModel(repository, lightContext)
+    override fun createViewModel(): HomeViewModel {
+        ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
+        return HomeViewModel(repository, lightContext)
+    }
 
     @Composable
     override fun Content() {

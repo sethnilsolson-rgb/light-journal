@@ -91,11 +91,61 @@ object WellnessAudioSynth {
 
     /**
      * Short 2-second silent marker WAV used as the terminal queue item when the user
-     * disables chime sound (Vibrate/Notification-only mode), so the detached audio
-     * service still wakes our completion callback at the exact second.
+     * disables chime sound (Vibrate-only mode), so the detached audio service still
+     * wakes our completion callback at the exact second.
      */
     fun ensureSilentEndMarkerWav(filesDir: File): File =
         ensureSilenceWav(filesDir, durationSec = 2, fileName = "silent_end_marker_v1.wav")
+
+    /**
+     * Ensures a ~30-second repeating two-tone gentle chime WAV for daily Journal &
+     * Meditation reminders. Plays a soft bell pair every 4.5 seconds for 30 seconds
+     * so it reliably gets your attention while the screen is off and stops immediately
+     * when you open Journal.
+     */
+    fun ensureReminderAlarm30sWav(filesDir: File): File {
+        val dir = audioDir(filesDir)
+        val outFile = File(dir, "reminder_alarm_30s_v1.wav")
+        val durationSec = 30
+        val totalSamples = CHIME_SAMPLE_RATE * durationSec
+        val expectedLength = (WAV_HEADER_BYTES + totalSamples * 2).toLong()
+        if (outFile.exists() && outFile.length() == expectedLength) {
+            return outFile
+        }
+
+        val pcm = ShortArray(totalSamples)
+        val attackSec = 0.015
+        // Two-tone chime pair every 4.5s across 30s: (t, freqHz)
+        val strikes = buildList {
+            var base = 0.0
+            while (base < 28.5) {
+                add(base to 528.0)
+                add((base + 0.55) to 660.0)
+                base += 4.5
+            }
+        }
+
+        for (i in 0 until totalSamples) {
+            val t = i.toDouble() / CHIME_SAMPLE_RATE
+            var mix = 0.0
+            for ((start, freq) in strikes) {
+                val dt = t - start
+                if (dt >= 0.0 && dt < 2.4) {
+                    val attack = min(1.0, dt / attackSec)
+                    val decay = exp(-2.4 * dt)
+                    val env = attack * decay
+                    val fundamental = sin(2.0 * PI * freq * dt)
+                    val harmonic2 = 0.30 * sin(2.0 * PI * (freq * 2.0) * dt)
+                    mix += (fundamental + harmonic2) * env * 0.50
+                }
+            }
+            val clamped = mix.coerceIn(-0.92, 0.92)
+            pcm[i] = (clamped * Short.MAX_VALUE).toInt().toShort()
+        }
+
+        writePcm16Wav(outFile, CHIME_SAMPLE_RATE, pcm)
+        return outFile
+    }
 
     private fun writeSilence8BitWav(outFile: File, sampleRate: Int, durationSec: Int) {
         val dataBytes = sampleRate * durationSec

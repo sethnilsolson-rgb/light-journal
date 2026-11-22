@@ -264,6 +264,10 @@ class JournalTest {
             // Verify chime actually contains non-zero audio energy
             val hasSignal = (44 until 44 + 4000).any { chimeBytes[it] != 0.toByte() }
             assertTrue(hasSignal)
+
+            val alarm30s = com.setholson.journal.data.WellnessAudioSynth.ensureReminderAlarm30sWav(tempDir)
+            assertTrue(alarm30s.exists())
+            assertEquals(44L + 30L * 22_050L * 2L, alarm30s.length())
         } finally {
             tempDir.deleteRecursively()
         }

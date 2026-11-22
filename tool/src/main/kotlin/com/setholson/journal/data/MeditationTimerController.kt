@@ -93,6 +93,7 @@ object MeditationTimerController {
         repository: JournalRepository,
     ) {
         latestVibrator = sealedActivity.vibrator
+        ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
         latestLightContext = lightContext
         latestRepository = repository
     }
@@ -266,7 +267,6 @@ object MeditationTimerController {
         }
     }
 
-    @SuppressLint("MissingPermission")
     private fun handleCompletion(playChimeSound: Boolean) {
         if (!completionHandled.compareAndSet(false, true)) return
 
@@ -276,7 +276,6 @@ object MeditationTimerController {
 
         val plannedMins = (activePlannedSeconds / 60).coerceAtLeast(1)
         val title = "Meditation Complete"
-        val body = "Your $plannedMins-minute meditation session is complete."
 
         // 1. Alarm-usage vibration (vibrates even while screen is OFF!)
         if (activeSettings.meditationVibrate) {
@@ -285,12 +284,7 @@ object MeditationTimerController {
             }
         }
 
-        // 2. Post LightOS Notification (alert + standby screen asterisk)
-        runCatching {
-            latestLightContext?.notifications?.post(title = title, text = body)
-        }
-
-        // 3. Log completed session & save gentle banner for next app open
+        // 2. Log completed session & save gentle banner for next app open
         val repo = latestRepository
         if (repo != null) {
             scope.launch {
@@ -308,7 +302,7 @@ object MeditationTimerController {
             }
         }
 
-        // 4. After the 6s chime finishes (or immediately if silent), stop detached playback
+        // 3. After the 6s chime finishes (or immediately if silent), stop detached playback
         //    so LightAudioService exits cleanly and uses zero idle battery.
         stopAfterChimeJob?.cancel()
         stopAfterChimeJob = scope.launch {

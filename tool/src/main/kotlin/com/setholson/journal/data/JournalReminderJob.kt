@@ -1,6 +1,5 @@
 package com.setholson.journal.data
 
-import android.annotation.SuppressLint
 import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.model.JournalSettings
 import com.thelightphone.sdk.LightJob
@@ -34,7 +33,7 @@ data class DueReminderEvaluation(
  *   reminder still fires reliably once the phone wakes briefly.
  * - If the user enables an 8:00 AM reminder at 9:00 PM, it will NOT falsely fire at 9:00 PM.
  * - Each reminder fires at most once per calendar date (`lastJournalReminderDate` /
- *   `lastMeditationReminderDate`), matching LightOS Calendar notification behavior.
+ *   `lastMeditationReminderDate`).
  */
 fun evaluateDueReminders(
     settings: JournalSettings,
@@ -81,7 +80,6 @@ private fun formatReminderClock(hour24: Int, minute: Int): String {
     return String.format(Locale.US, "%d:%02d %s", h, minute, amPm)
 }
 
-@SuppressLint("MissingPermission")
 @LightJob(JOURNAL_REMINDER_JOB_KEY)
 val journalReminderJobHandler: LightJobHandler = { ctx, _ ->
     runCatching {
@@ -122,15 +120,20 @@ val journalReminderJobHandler: LightJobHandler = { ctx, _ ->
                 }
             }
 
-            // Posts a LightOS notification (alert + standby screen asterisk)
-            ctx.notifications.post(title = title, text = text)
-
+            // Persist in-app banner first so opening Journal shows it immediately
             repo.saveSettings(
                 eval.updatedSettings.copy(
                     lastReminderBannerTitle = title,
                     lastReminderBannerBody = text,
                     lastReminderBannerKind = kind,
                 ),
+            )
+
+            // Play ~30s gentle alarm chime + pulsing alarm vibration (stops immediately when Journal opens)
+            ReminderAlarmController.triggerReminderAlert(
+                filesDir = ctx.filesDir,
+                playChime = settings.meditationChimeSound,
+                vibrate = settings.meditationVibrate,
             )
         }
     }
