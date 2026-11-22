@@ -41,6 +41,11 @@ data class JournalSettings(
     val meditationReminderMinute: Int = 30,
     val lastJournalReminderDate: String = "",
     val lastMeditationReminderDate: String = "",
+    val meditationChimeSound: Boolean = true,
+    val meditationVibrate: Boolean = true,
+    val lastReminderBannerTitle: String = "",
+    val lastReminderBannerBody: String = "",
+    val lastReminderBannerKind: String = "",
 )
 
 data class JournalEntry(

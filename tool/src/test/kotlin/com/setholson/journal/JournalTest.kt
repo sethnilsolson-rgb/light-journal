@@ -182,4 +182,90 @@ class JournalTest {
         assertEquals("8:30 PM", formatTime12h(20, 30))
         assertEquals("7:05 AM", formatTime12h(7, 5))
     }
+
+    @Test
+    fun evaluateDueReminders_handlesExactTimeDozeDelayGraceWindowAndDedup() {
+        val settings = com.setholson.journal.model.JournalSettings(
+            journalReminderEnabled = true,
+            journalReminderHour = 20,
+            journalReminderMinute = 30,
+            meditationReminderEnabled = true,
+            meditationReminderHour = 7,
+            meditationReminderMinute = 30,
+        )
+
+        // Before 7:30 AM (7:15 AM = 435): nothing due
+        val early = com.setholson.journal.data.evaluateDueReminders(settings, 7 * 60 + 15, "2026-11-22")
+        assertEquals(false, early.anyDue)
+
+        // 7:45 AM (15m after due, e.g., Doze delay): meditation due, journal not due
+        val morning = com.setholson.journal.data.evaluateDueReminders(settings, 7 * 60 + 45, "2026-11-22")
+        assertEquals(false, morning.journalDue)
+        assertEquals(true, morning.meditationDue)
+        assertEquals("2026-11-22", morning.updatedSettings.lastMeditationReminderDate)
+
+        // 8:00 AM same day after already delivered: should NOT fire again
+        val morningRepeat = com.setholson.journal.data.evaluateDueReminders(
+            morning.updatedSettings,
+            8 * 60,
+            "2026-11-22",
+        )
+        assertEquals(false, morningRepeat.anyDue)
+
+        // 1:00 PM (> 3 hours after 7:30 AM, fresh settings): outside grace window so no false fire
+        val tooLate = com.setholson.journal.data.evaluateDueReminders(settings, 13 * 60, "2026-11-22")
+        assertEquals(false, tooLate.anyDue)
+
+        // 8:30 PM: journal reminder due
+        val evening = com.setholson.journal.data.evaluateDueReminders(
+            morning.updatedSettings,
+            20 * 60 + 30,
+            "2026-11-22",
+        )
+        assertEquals(true, evening.journalDue)
+        assertEquals(false, evening.meditationDue)
+        assertEquals("2026-11-22", evening.updatedSettings.lastJournalReminderDate)
+
+        // Both set to same time -> both due together
+        val bothSameTime = settings.copy(
+            meditationReminderHour = 20,
+            meditationReminderMinute = 30,
+        )
+        val combined = com.setholson.journal.data.evaluateDueReminders(bothSameTime, 20 * 60 + 35, "2026-11-22")
+        assertEquals(true, combined.journalDue)
+        assertEquals(true, combined.meditationDue)
+    }
+
+    @Test
+    fun wellnessAudioSynth_generatesValidSilenceAndChimeWavs() {
+        val tempDir = Files.createTempDirectory("wellness_audio_test").toFile()
+        try {
+            val silence = com.setholson.journal.data.WellnessAudioSynth.ensureSilenceWav(
+                filesDir = tempDir,
+                durationSec = 3,
+                fileName = "silence_3s.wav",
+            )
+            assertTrue(silence.exists())
+            // 44-byte WAV header + 3s * 8000 samples/sec * 1 byte
+            assertEquals(44L + 24_000L, silence.length())
+            val silenceBytes = silence.readBytes()
+            assertEquals("RIFF", String(silenceBytes, 0, 4, Charsets.US_ASCII))
+            assertEquals("WAVE", String(silenceBytes, 8, 4, Charsets.US_ASCII))
+            // Unsigned 8-bit silence is 0x80
+            assertEquals(0x80.toByte(), silenceBytes[44])
+            assertEquals(0x80.toByte(), silenceBytes[silenceBytes.lastIndex])
+
+            val chime = com.setholson.journal.data.WellnessAudioSynth.ensureMeditationChimeWav(tempDir)
+            assertTrue(chime.exists())
+            // 44-byte WAV header + 6s * 22050 samples/sec * 2 bytes
+            assertEquals(44L + 6L * 22_050L * 2L, chime.length())
+            val chimeBytes = chime.readBytes()
+            assertEquals("RIFF", String(chimeBytes, 0, 4, Charsets.US_ASCII))
+            // Verify chime actually contains non-zero audio energy
+            val hasSignal = (44 until 44 + 4000).any { chimeBytes[it] != 0.toByte() }
+            assertTrue(hasSignal)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

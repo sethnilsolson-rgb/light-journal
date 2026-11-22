@@ -27,15 +27,19 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalPrompt
 import com.setholson.journal.data.JournalPrompts
+import com.setholson.journal.data.JournalReminderScheduler
 import com.setholson.journal.data.JournalRepository
+import com.setholson.journal.data.MeditationTimerController
 import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.model.JournalEntry
 import com.setholson.journal.model.JournalMood
+import com.setholson.journal.model.JournalSettings
 import com.setholson.journal.model.JournalStats
 import com.thelightphone.sdk.InitialScreen
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
+import com.thelightphone.sdk.SealedLightContext
 import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.buildDatabase
 import com.thelightphone.sdk.ui.LightBarButton
@@ -60,6 +64,7 @@ import java.util.Locale
 
 class HomeViewModel(
     private val repository: JournalRepository,
+    private val lightContext: SealedLightContext,
 ) : LightViewModel<Unit>() {
 
     private val _entries = MutableStateFlow<List<JournalEntry>>(emptyList())
@@ -73,6 +78,12 @@ class HomeViewModel(
 
     private val _dailyPrompt = MutableStateFlow(todayPrompt())
     val dailyPrompt: StateFlow<JournalPrompt> = _dailyPrompt.asStateFlow()
+
+    private val _settings = MutableStateFlow(JournalSettings())
+    val settings: StateFlow<JournalSettings> = _settings.asStateFlow()
+
+    val meditationRunning: StateFlow<Boolean> = MeditationTimerController.isRunning
+    val meditationRemainingSec: StateFlow<Int> = MeditationTimerController.remainingSeconds
 
     private var appliedDefaultOledDark = false
 
@@ -91,6 +102,8 @@ class HomeViewModel(
             appliedDefaultOledDark = true
             LightThemeController.setDarkTheme()
         }
+        // Clear any active LightOS standby asterisk once the user opens Journal
+        runCatching { lightContext.notifications.cancel() }
         refresh()
     }
 
@@ -99,6 +112,21 @@ class HomeViewModel(
             _entries.value = repository.getAllEntries()
             _onThisDay.value = repository.getOnThisDayEntries()
             _stats.value = repository.getStats()
+            val s = repository.getSettings()
+            _settings.value = s
+            JournalReminderScheduler.sync(lightContext, s)
+        }
+    }
+
+    fun dismissReminderBanner() {
+        viewModelScope.launch {
+            val cleared = _settings.value.copy(
+                lastReminderBannerTitle = "",
+                lastReminderBannerBody = "",
+                lastReminderBannerKind = "",
+            )
+            _settings.value = cleared
+            repository.saveSettings(cleared)
         }
     }
 
@@ -127,7 +155,7 @@ class HomeScreen(
     override val viewModelClass: Class<HomeViewModel>
         get() = HomeViewModel::class.java
 
-    override fun createViewModel() = HomeViewModel(repository)
+    override fun createViewModel() = HomeViewModel(repository, lightContext)
 
     @Composable
     override fun Content() {
@@ -136,6 +164,9 @@ class HomeScreen(
         val onThisDay by viewModel.onThisDay.collectAsState()
         val stats by viewModel.stats.collectAsState()
         val dailyPrompt by viewModel.dailyPrompt.collectAsState()
+        val settings by viewModel.settings.collectAsState()
+        val medRunning by viewModel.meditationRunning.collectAsState()
+        val medRemainingSec by viewModel.meditationRemainingSec.collectAsState()
 
         val currentYear = Calendar.getInstance().get(Calendar.YEAR)
 
@@ -208,6 +239,110 @@ class HomeScreen(
                                 },
                                 modifier = Modifier.weight(0.9f),
                             )
+                        }
+
+                        // Active screen-off meditation indicator
+                        if (medRunning) {
+                            val m = medRemainingSec / 60
+                            val s = medRemainingSec % 60
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = sidePad)
+                                    .background(content, RoundedCornerShape(6.dp))
+                                    .lightClickable {
+                                        navigateTo(screenFactory = { act ->
+                                            WellnessScreen(act, initialTab = WellnessTab.MEDITATE)
+                                        })
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "Meditation running • %d:%02d left", m, s),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = bg,
+                                )
+                                Text(
+                                    text = "Open →",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = bg,
+                                )
+                            }
+                        }
+
+                        // Delivered Reminder / Meditation Complete Banner
+                        if (settings.lastReminderBannerTitle.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = sidePad)
+                                    .border(1.5.dp, content.copy(alpha = 0.85f), RoundedCornerShape(6.dp))
+                                    .padding(10.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = settings.lastReminderBannerTitle,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = content,
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .lightClickable { viewModel.dismissReminderBanner() }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    ) {
+                                        LightText(text = "Dismiss", variant = LightTextVariant.Detail, lighten = true)
+                                    }
+                                }
+                                if (settings.lastReminderBannerBody.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    LightText(
+                                        text = settings.lastReminderBannerBody,
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                val isMeditation = settings.lastReminderBannerKind == "meditation"
+                                Box(
+                                    modifier = Modifier
+                                        .border(1.dp, content.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                                        .lightClickable {
+                                            viewModel.dismissReminderBanner()
+                                            if (isMeditation) {
+                                                navigateTo(screenFactory = { act ->
+                                                    WellnessScreen(act, initialTab = WellnessTab.MEDITATE)
+                                                })
+                                            } else {
+                                                navigateTo(screenFactory = { act ->
+                                                    EntryEditorScreen(
+                                                        act,
+                                                        entryId = null,
+                                                        initialPrompt = dailyPrompt.text,
+                                                    )
+                                                })
+                                            }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    LightText(
+                                        text = if (isMeditation) "Start Meditation" else "Write Entry",
+                                        variant = LightTextVariant.Detail,
+                                    )
+                                }
+                            }
                         }
 
                         // Quiet Stats Line

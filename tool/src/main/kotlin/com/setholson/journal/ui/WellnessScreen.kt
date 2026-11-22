@@ -1,5 +1,7 @@
 package com.setholson.journal.ui
 
+import android.Manifest
+import android.annotation.SuppressLint
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -15,8 +17,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -27,6 +34,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalReminderScheduler
 import com.setholson.journal.data.JournalRepository
+import com.setholson.journal.data.MeditationTimerController
 import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.model.BreathingPattern
 import com.setholson.journal.model.JournalSettings
@@ -36,6 +44,10 @@ import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SealedLightContext
 import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.buildDatabase
+import com.thelightphone.sdk.checkPermission
+import com.thelightphone.sdk.rememberPermissionRequestLauncher
+import com.thelightphone.sdk.shared.LightServiceMethod
+import com.thelightphone.sdk.shared.asKotlinResult
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
@@ -66,23 +78,17 @@ enum class WellnessTab(val label: String) {
 class WellnessViewModel(
     private val repository: JournalRepository,
     private val lightContext: SealedLightContext,
+    private val sealedActivity: SealedLightActivity,
 ) : LightViewModel<Unit>() {
 
     private val _tab = MutableStateFlow(WellnessTab.MEDITATE)
     val tab: StateFlow<WellnessTab> = _tab.asStateFlow()
 
-    // Meditation Timer
-    private val _meditationMinutes = MutableStateFlow(5)
-    val meditationMinutes: StateFlow<Int> = _meditationMinutes.asStateFlow()
-
-    private val _remainingSeconds = MutableStateFlow(5 * 60)
-    val remainingSeconds: StateFlow<Int> = _remainingSeconds.asStateFlow()
-
-    private val _timerRunning = MutableStateFlow(false)
-    val timerRunning: StateFlow<Boolean> = _timerRunning.asStateFlow()
-
-    private val _timerCompleted = MutableStateFlow(false)
-    val timerCompleted: StateFlow<Boolean> = _timerCompleted.asStateFlow()
+    // Screen-off capable Meditation Timer (backed by Detached LightAudioService)
+    val meditationMinutes: StateFlow<Int> = MeditationTimerController.selectedMinutes
+    val remainingSeconds: StateFlow<Int> = MeditationTimerController.remainingSeconds
+    val timerRunning: StateFlow<Boolean> = MeditationTimerController.isRunning
+    val timerCompleted: StateFlow<Boolean> = MeditationTimerController.isCompleted
 
     // Breathing Pacer
     private val _pattern = MutableStateFlow(BreathingPattern.BOX)
@@ -100,18 +106,23 @@ class WellnessViewModel(
     private val _breathCycles = MutableStateFlow(0)
     val breathCycles: StateFlow<Int> = _breathCycles.asStateFlow()
 
-    // Schedule / Reminders
+    // Schedule / Reminders & Alerts
     private val _settings = MutableStateFlow(JournalSettings())
     val settings: StateFlow<JournalSettings> = _settings.asStateFlow()
 
     private val _totalCalmMinutes = MutableStateFlow(0)
     val totalCalmMinutes: StateFlow<Int> = _totalCalmMinutes.asStateFlow()
 
-    private var timerJob: Job? = null
+    private val _testNoticeStatus = MutableStateFlow<String?>(null)
+    val testNoticeStatus: StateFlow<String?> = _testNoticeStatus.asStateFlow()
+
     private var breathJob: Job? = null
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
+        MeditationTimerController.attachContext(sealedActivity, lightContext, repository)
+        // Clear any pending LightOS standby asterisk once the user opens Wellness
+        runCatching { lightContext.notifications.cancel() }
         viewModelScope.launch {
             _settings.value = repository.getSettings()
             _totalCalmMinutes.value = repository.getStats().totalMeditationMinutes
@@ -120,59 +131,40 @@ class WellnessViewModel(
 
     fun selectTab(newTab: WellnessTab) {
         if (_tab.value != newTab) {
-            pauseMeditation()
             stopBreathing()
+            _testNoticeStatus.value = null
             _tab.value = newTab
         }
     }
 
-    // ---- Meditation ----
+    // ---- Meditation (runs while phone screen is OFF!) ----
 
     fun setMeditationMinutes(mins: Int) {
-        pauseMeditation()
-        _meditationMinutes.value = mins
-        _remainingSeconds.value = mins * 60
-        _timerCompleted.value = false
+        MeditationTimerController.selectMinutes(mins)
     }
 
-    fun toggleMeditation(onFinishHaptic: () -> Unit) {
-        if (_timerRunning.value) {
-            pauseMeditation()
-        } else {
-            if (_remainingSeconds.value <= 0) {
-                _remainingSeconds.value = _meditationMinutes.value * 60
-            }
-            _timerCompleted.value = false
-            _timerRunning.value = true
-            timerJob?.cancel()
-            timerJob = viewModelScope.launch {
-                while (isActive && _remainingSeconds.value > 0) {
-                    delay(1000L)
-                    val next = (_remainingSeconds.value - 1).coerceAtLeast(0)
-                    _remainingSeconds.value = next
-                    if (next == 0) {
-                        _timerRunning.value = false
-                        _timerCompleted.value = true
-                        onFinishHaptic()
-                        repository.logWellnessSession("Meditation", _meditationMinutes.value * 60)
-                        _totalCalmMinutes.value = repository.getStats().totalMeditationMinutes
-                        break
-                    }
-                }
-            }
-        }
-    }
-
-    fun pauseMeditation() {
-        timerJob?.cancel()
-        timerJob = null
-        _timerRunning.value = false
+    fun toggleMeditation() {
+        MeditationTimerController.startOrPause(
+            sealedActivity = sealedActivity,
+            lightContext = lightContext,
+            repository = repository,
+            settings = _settings.value,
+        )
     }
 
     fun resetMeditation() {
-        pauseMeditation()
-        _remainingSeconds.value = _meditationMinutes.value * 60
-        _timerCompleted.value = false
+        MeditationTimerController.reset()
+        viewModelScope.launch {
+            _totalCalmMinutes.value = repository.getStats().totalMeditationMinutes
+        }
+    }
+
+    fun toggleMeditationChime() {
+        updateSettings { it.copy(meditationChimeSound = !it.meditationChimeSound) }
+    }
+
+    fun toggleMeditationVibrate() {
+        updateSettings { it.copy(meditationVibrate = !it.meditationVibrate) }
     }
 
     // ---- Guided Breathing ----
@@ -245,7 +237,12 @@ class WellnessViewModel(
     fun stepJournalReminder(deltaMinutes: Int) {
         updateSettings { s ->
             val total = (s.journalReminderHour * 60 + s.journalReminderMinute + deltaMinutes + 1440) % 1440
-            s.copy(journalReminderHour = total / 60, journalReminderMinute = total % 60)
+            s.copy(
+                journalReminderHour = total / 60,
+                journalReminderMinute = total % 60,
+                // Reset today's delivered mark so adjusting to a new upcoming time today works
+                lastJournalReminderDate = "",
+            )
         }
     }
 
@@ -256,32 +253,51 @@ class WellnessViewModel(
     fun stepMeditationReminder(deltaMinutes: Int) {
         updateSettings { s ->
             val total = (s.meditationReminderHour * 60 + s.meditationReminderMinute + deltaMinutes + 1440) % 1440
-            s.copy(meditationReminderHour = total / 60, meditationReminderMinute = total % 60)
+            s.copy(
+                meditationReminderHour = total / 60,
+                meditationReminderMinute = total % 60,
+                lastMeditationReminderDate = "",
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun sendTestNotification() {
+        runCatching {
+            lightContext.notifications.post(
+                title = "Journal Reminder",
+                text = "Screen-off notifications are ready. Lock phone to see the standby indicator.",
+            )
+            _testNoticeStatus.value = "Test notification sent! Check your LightOS alert / standby *."
+        }.onFailure {
+            _testNoticeStatus.value = "Could not send notification — please allow Notifications first."
         }
     }
 
     override fun onScreenHide(screen: SimpleLightScreen<Unit>) {
-        pauseMeditation()
+        // IMPORTANT: Do NOT pause meditation on screen hide — it continues with screen off!
         stopBreathing()
         super.onScreenHide(screen)
     }
 
     override fun onAppPause() {
-        pauseMeditation()
+        // IMPORTANT: Do NOT pause meditation on screen lock / app pause!
         stopBreathing()
         super.onAppPause()
     }
 
     override fun onCleared() {
-        pauseMeditation()
         stopBreathing()
         super.onCleared()
     }
 }
 
 class WellnessScreen(
-    sealedActivity: SealedLightActivity,
+    private val sealedActivity: SealedLightActivity,
+    private val initialTab: WellnessTab = WellnessTab.MEDITATE,
 ) : LightScreen<Unit, WellnessViewModel>(sealedActivity) {
+
+    private var resumeCount by mutableIntStateOf(0)
 
     private val repository = JournalRepository.getInstance(
         dbProvider = {
@@ -298,7 +314,16 @@ class WellnessScreen(
     override val viewModelClass: Class<WellnessViewModel>
         get() = WellnessViewModel::class.java
 
-    override fun createViewModel() = WellnessViewModel(repository, lightContext)
+    override fun createViewModel() = WellnessViewModel(repository, lightContext, sealedActivity).also {
+        if (initialTab != WellnessTab.MEDITATE) {
+            it.selectTab(initialTab)
+        }
+    }
+
+    override fun willShow() {
+        super.willShow()
+        resumeCount++
+    }
 
     @Composable
     override fun Content() {
@@ -315,7 +340,19 @@ class WellnessScreen(
         val breathCycles by viewModel.breathCycles.collectAsState()
         val settings by viewModel.settings.collectAsState()
         val totalCalmMinutes by viewModel.totalCalmMinutes.collectAsState()
+        val testNoticeStatus by viewModel.testNoticeStatus.collectAsState()
         val haptics = LocalHapticFeedback.current
+
+        var notificationsGranted by remember { mutableStateOf(true) }
+        val notificationPermissionLauncher =
+            rememberPermissionRequestLauncher(Manifest.permission.POST_NOTIFICATIONS)
+
+        LaunchedEffect(resumeCount) {
+            notificationsGranted = checkPermission(Manifest.permission.POST_NOTIFICATIONS)
+                .asKotlinResult
+                .map { it.permissionResult == LightServiceMethod.GetPermission.Result.Granted }
+                .getOrDefault(false)
+        }
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -377,7 +414,15 @@ class WellnessScreen(
                     ) {
                         when (tab) {
                             WellnessTab.MEDITATE -> {
-                                Spacer(modifier = Modifier.height(14.dp))
+                                if (!notificationsGranted) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    NotificationPermissionBanner(
+                                        onRequest = { notificationPermissionLauncher?.launch() },
+                                        modifier = Modifier.padding(end = sidePad),
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(12.dp))
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -387,7 +432,7 @@ class WellnessScreen(
                                             color = content.copy(alpha = if (timerRunning) 0.9f else 0.4f),
                                             shape = RoundedCornerShape(8.dp),
                                         )
-                                        .padding(vertical = 28.dp),
+                                        .padding(vertical = 24.dp, horizontal = 12.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -403,8 +448,8 @@ class WellnessScreen(
                                         LightText(
                                             text = when {
                                                 timerCompleted -> "Session complete • Logged"
-                                                timerRunning -> "Quiet stillness..."
-                                                else -> "Silent meditation timer"
+                                                timerRunning -> "Running • Safe to turn screen off"
+                                                else -> "Works with phone screen off"
                                             },
                                             variant = LightTextVariant.Detail,
                                             lighten = true,
@@ -412,7 +457,7 @@ class WellnessScreen(
                                     }
                                 }
 
-                                Spacer(modifier = Modifier.height(14.dp))
+                                Spacer(modifier = Modifier.height(12.dp))
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -439,7 +484,7 @@ class WellnessScreen(
                                     }
                                 }
 
-                                Spacer(modifier = Modifier.height(14.dp))
+                                Spacer(modifier = Modifier.height(12.dp))
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -452,9 +497,10 @@ class WellnessScreen(
                                             .background(content, RoundedCornerShape(6.dp))
                                             .lightClickable {
                                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                viewModel.toggleMeditation {
-                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                if (!timerRunning && !notificationsGranted) {
+                                                    notificationPermissionLauncher?.launch()
                                                 }
+                                                viewModel.toggleMeditation()
                                             }
                                             .padding(vertical = 12.dp),
                                         contentAlignment = Alignment.Center,
@@ -478,8 +524,30 @@ class WellnessScreen(
                                     }
                                 }
 
+                                Spacer(modifier = Modifier.height(10.dp))
+                                // End-of-Session Alert Toggles
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = sidePad),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    AlertToggleChip(
+                                        label = "Bell Chime",
+                                        enabled = settings.meditationChimeSound,
+                                        onClick = { viewModel.toggleMeditationChime() },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    AlertToggleChip(
+                                        label = "Vibrate",
+                                        enabled = settings.meditationVibrate,
+                                        onClick = { viewModel.toggleMeditationVibrate() },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+
                                 if (timerCompleted) {
-                                    Spacer(modifier = Modifier.height(14.dp))
+                                    Spacer(modifier = Modifier.height(12.dp))
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -501,12 +569,20 @@ class WellnessScreen(
                                     }
                                 }
 
-                                Spacer(modifier = Modifier.height(16.dp))
+                                Spacer(modifier = Modifier.height(14.dp))
+                                LightText(
+                                    text = "You can lock your phone while meditating — a singing-bowl chime, alarm vibration, and LightOS notification alert you when time is up.",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                Spacer(modifier = Modifier.height(8.dp))
                                 LightText(
                                     text = "Total logged mindfulness: $totalCalmMinutes min",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
-                                    modifier = Modifier.padding(end = sidePad),
+                                    modifier = Modifier.padding(end = sidePad, bottom = 18.dp),
                                 )
                             }
 
@@ -609,6 +685,14 @@ class WellnessScreen(
 
                             WellnessTab.REMINDERS -> {
                                 Spacer(modifier = Modifier.height(10.dp))
+
+                                if (!notificationsGranted) {
+                                    NotificationPermissionBanner(
+                                        onRequest = { notificationPermissionLauncher?.launch() },
+                                        modifier = Modifier.padding(end = sidePad, bottom = 10.dp),
+                                    )
+                                }
+
                                 LightText(
                                     text = "DAILY ROUTINE REMINDERS",
                                     variant = LightTextVariant.Detail,
@@ -618,12 +702,16 @@ class WellnessScreen(
 
                                 ReminderScheduleCard(
                                     title = "Daily Journal Reminder",
-                                    subtitle = "Reminds you only if you haven't written today",
+                                    subtitle = "Notifies you with today's prompt even while screen is off",
                                     enabled = settings.journalReminderEnabled,
                                     timeLabel = formatTime12h(settings.journalReminderHour, settings.journalReminderMinute),
-                                    onToggle = { viewModel.toggleJournalReminder() },
-                                    onMinus = { viewModel.stepJournalReminder(-30) },
-                                    onPlus = { viewModel.stepJournalReminder(30) },
+                                    onToggle = {
+                                        if (!settings.journalReminderEnabled && !notificationsGranted) {
+                                            notificationPermissionLauncher?.launch()
+                                        }
+                                        viewModel.toggleJournalReminder()
+                                    },
+                                    onStep = { delta -> viewModel.stepJournalReminder(delta) },
                                     modifier = Modifier.padding(end = sidePad),
                                 )
 
@@ -631,14 +719,51 @@ class WellnessScreen(
 
                                 ReminderScheduleCard(
                                     title = "Daily Meditation Reminder",
-                                    subtitle = "Gentle nudge for a quiet breathing or stillness break",
+                                    subtitle = "Gentle daily alert for quiet stillness or breathing",
                                     enabled = settings.meditationReminderEnabled,
                                     timeLabel = formatTime12h(settings.meditationReminderHour, settings.meditationReminderMinute),
-                                    onToggle = { viewModel.toggleMeditationReminder() },
-                                    onMinus = { viewModel.stepMeditationReminder(-30) },
-                                    onPlus = { viewModel.stepMeditationReminder(30) },
+                                    onToggle = {
+                                        if (!settings.meditationReminderEnabled && !notificationsGranted) {
+                                            notificationPermissionLauncher?.launch()
+                                        }
+                                        viewModel.toggleMeditationReminder()
+                                    },
+                                    onStep = { delta -> viewModel.stepMeditationReminder(delta) },
                                     modifier = Modifier.padding(end = sidePad),
                                 )
+
+                                Spacer(modifier = Modifier.height(12.dp))
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = sidePad)
+                                        .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                                        .lightClickable {
+                                            if (!notificationsGranted) {
+                                                notificationPermissionLauncher?.launch()
+                                            } else {
+                                                viewModel.sendTestNotification()
+                                            }
+                                        }
+                                        .padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    LightText(
+                                        text = if (notificationsGranted) "Send Test Notification" else "Allow Notifications",
+                                        variant = LightTextVariant.Detail,
+                                    )
+                                }
+
+                                testNoticeStatus?.let { msg ->
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    LightText(
+                                        text = msg,
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        modifier = Modifier.padding(end = sidePad),
+                                    )
+                                }
 
                                 Spacer(modifier = Modifier.height(14.dp))
                                 HorizontalDivider(
@@ -648,7 +773,7 @@ class WellnessScreen(
                                 )
                                 Spacer(modifier = Modifier.height(10.dp))
                                 LightText(
-                                    text = "Battery-friendly: background checks are automatically cancelled whenever both reminders are OFF.",
+                                    text = "Works while the phone screen is off via LightOS notifications (asterisk on standby screen). Checks every ~15 min and stops completely when both reminders are OFF to protect battery.",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                     modifier = Modifier.padding(end = sidePad, bottom = 18.dp),
@@ -663,14 +788,77 @@ class WellnessScreen(
 }
 
 @Composable
+private fun NotificationPermissionBanner(
+    onRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val content = LightThemeTokens.colors.content
+    val bg = LightThemeTokens.colors.background
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(content, RoundedCornerShape(6.dp))
+            .lightClickable(onClick = onRequest)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = "Notifications OFF — Tap to enable screen-off alerts",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = bg,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun AlertToggleChip(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val content = LightThemeTokens.colors.content
+    val bg = LightThemeTokens.colors.background
+    Row(
+        modifier = modifier
+            .border(1.dp, content.copy(alpha = if (enabled) 0.85f else 0.35f), RoundedCornerShape(5.dp))
+            .lightClickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            color = content,
+        )
+        Box(
+            modifier = Modifier
+                .background(if (enabled) content else bg, RoundedCornerShape(3.dp))
+                .border(1.dp, content.copy(alpha = 0.6f), RoundedCornerShape(3.dp))
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = if (enabled) "ON" else "OFF",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (enabled) bg else content,
+            )
+        }
+    }
+}
+
+@Composable
 private fun ReminderScheduleCard(
     title: String,
     subtitle: String,
     enabled: Boolean,
     timeLabel: String,
     onToggle: () -> Unit,
-    onMinus: () -> Unit,
-    onPlus: () -> Unit,
+    onStep: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val content = LightThemeTokens.colors.content
@@ -709,32 +897,44 @@ private fun ReminderScheduleCard(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        Row(
+        Box(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            contentAlignment = Alignment.Center,
         ) {
-            Box(
-                modifier = Modifier
-                    .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
-                    .lightClickable(onClick = onMinus)
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-            ) {
-                LightText(text = "−30m", variant = LightTextVariant.Detail)
-            }
             Text(
                 text = timeLabel,
-                fontSize = 18.sp,
+                fontSize = 20.sp,
                 fontWeight = FontWeight.Medium,
                 color = content,
             )
-            Box(
-                modifier = Modifier
-                    .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
-                    .lightClickable(onClick = onPlus)
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-            ) {
-                LightText(text = "+30m", variant = LightTextVariant.Detail)
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            listOf(
+                "−1h" to -60,
+                "−15m" to -15,
+                "+15m" to 15,
+                "+1h" to 60,
+            ).forEach { (label, delta) ->
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .border(1.dp, content.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+                        .lightClickable { onStep(delta) }
+                        .padding(vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 12.sp,
+                        color = content,
+                    )
+                }
             }
         }
     }
