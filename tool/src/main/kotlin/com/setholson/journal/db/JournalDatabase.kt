@@ -1,0 +1,125 @@
+package com.setholson.journal.db
+
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.PrimaryKey
+import androidx.room.Query
+import androidx.room.RoomDatabase
+
+@Entity(
+    tableName = "journal_entries",
+    indices = [
+        Index(value = ["month", "dayOfMonth"]),
+        Index(value = ["createdAtEpochMs"]),
+        Index(value = ["externalId"]),
+    ],
+)
+data class JournalEntryEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0L,
+    val externalId: String = "",
+    val createdAtEpochMs: Long,
+    val updatedAtEpochMs: Long,
+    val year: Int,
+    val month: Int,
+    val dayOfMonth: Int,
+    val title: String = "",
+    val body: String = "",
+    val promptUsed: String = "",
+    val mood: String = "NONE",
+    val tagsCsv: String = "",
+    val locationName: String = "",
+    val weatherSummary: String = "",
+    val circumstances: String = "",
+    val photoPathsJson: String = "[]",
+    val starred: Boolean = false,
+    val sourceApp: String = "Light Journal",
+)
+
+@Entity(tableName = "wellness_sessions")
+data class WellnessSessionEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0L,
+    val completedAtEpochMs: Long,
+    val dateIso: String,
+    val type: String, // "Meditation" or "Breathing"
+    val durationSeconds: Int,
+    val notes: String = "",
+)
+
+@Entity(tableName = "journal_settings")
+data class JournalSettingEntity(
+    @PrimaryKey
+    val key: String,
+    val value: String,
+)
+
+@Dao
+interface JournalDao {
+    @Query("SELECT * FROM journal_entries ORDER BY createdAtEpochMs DESC")
+    suspend fun getAllEntriesDesc(): List<JournalEntryEntity>
+
+    @Query("SELECT * FROM journal_entries WHERE id = :id LIMIT 1")
+    suspend fun getEntryById(id: Long): JournalEntryEntity?
+
+    @Query("SELECT * FROM journal_entries WHERE externalId = :externalId AND externalId != '' LIMIT 1")
+    suspend fun getEntryByExternalId(externalId: String): JournalEntryEntity?
+
+    @Query(
+        "SELECT * FROM journal_entries " +
+            "WHERE month = :month AND dayOfMonth = :dayOfMonth AND year < :currentYear " +
+            "ORDER BY year DESC, createdAtEpochMs DESC"
+    )
+    suspend fun getOnThisDayEntries(month: Int, dayOfMonth: Int, currentYear: Int): List<JournalEntryEntity>
+
+    @Query(
+        "SELECT * FROM journal_entries " +
+            "WHERE year = :year AND month = :month AND dayOfMonth = :dayOfMonth " +
+            "ORDER BY createdAtEpochMs DESC"
+    )
+    suspend fun getEntriesForDate(year: Int, month: Int, dayOfMonth: Int): List<JournalEntryEntity>
+
+    @Query("SELECT * FROM journal_entries WHERE starred = 1 ORDER BY createdAtEpochMs DESC")
+    suspend fun getStarredEntries(): List<JournalEntryEntity>
+
+    @Query("SELECT * FROM journal_entries WHERE photoPathsJson != '[]' AND photoPathsJson != '' ORDER BY createdAtEpochMs DESC")
+    suspend fun getEntriesWithPhotos(): List<JournalEntryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertEntry(entry: JournalEntryEntity): Long
+
+    @Query("DELETE FROM journal_entries WHERE id = :id")
+    suspend fun deleteEntry(id: Long)
+
+    @Query("SELECT * FROM wellness_sessions ORDER BY completedAtEpochMs DESC")
+    suspend fun getAllWellnessSessions(): List<WellnessSessionEntity>
+
+    @Query("SELECT COUNT(*) FROM wellness_sessions WHERE dateIso = :dateIso")
+    suspend fun countWellnessSessionsOnDate(dateIso: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertWellnessSession(session: WellnessSessionEntity): Long
+
+    @Query("SELECT value FROM journal_settings WHERE key = :key LIMIT 1")
+    suspend fun getSetting(key: String): String?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putSetting(setting: JournalSettingEntity)
+}
+
+@Database(
+    entities = [
+        JournalEntryEntity::class,
+        WellnessSessionEntity::class,
+        JournalSettingEntity::class,
+    ],
+    version = 1,
+    exportSchema = false,
+)
+abstract class JournalDatabase : RoomDatabase() {
+    abstract fun journalDao(): JournalDao
+}

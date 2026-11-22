@@ -1,0 +1,482 @@
+package com.setholson.journal.ui
+
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewModelScope
+import com.setholson.journal.data.JournalRepository
+import com.setholson.journal.db.JournalDatabase
+import com.setholson.journal.model.JournalEntry
+import com.setholson.journal.model.JournalMood
+import com.thelightphone.sdk.LightScreen
+import com.thelightphone.sdk.LightViewModel
+import com.thelightphone.sdk.SealedLightActivity
+import com.thelightphone.sdk.SimpleLightScreen
+import com.thelightphone.sdk.buildDatabase
+import com.thelightphone.sdk.ui.LightBarButton
+import com.thelightphone.sdk.ui.LightIcons
+import com.thelightphone.sdk.ui.LightScrollView
+import com.thelightphone.sdk.ui.LightText
+import com.thelightphone.sdk.ui.LightTextVariant
+import com.thelightphone.sdk.ui.LightTheme
+import com.thelightphone.sdk.ui.LightThemeController
+import com.thelightphone.sdk.ui.LightThemeTokens
+import com.thelightphone.sdk.ui.LightTopBar
+import com.thelightphone.sdk.ui.LightTopBarCenter
+import com.thelightphone.sdk.ui.gridUnitsAsDp
+import com.thelightphone.sdk.ui.lightClickable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Locale
+
+class EntryDetailViewModel(
+    private val repository: JournalRepository,
+    private val entryId: Long,
+) : LightViewModel<Unit>() {
+
+    private val _entry = MutableStateFlow<JournalEntry?>(null)
+    val entry: StateFlow<JournalEntry?> = _entry.asStateFlow()
+
+    private val _confirmDelete = MutableStateFlow(false)
+    val confirmDelete: StateFlow<Boolean> = _confirmDelete.asStateFlow()
+
+    override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
+        super.onScreenShow(screen)
+        viewModelScope.launch {
+            _entry.value = repository.getEntryById(entryId)
+        }
+    }
+
+    fun toggleStar() {
+        viewModelScope.launch {
+            _entry.value = repository.toggleStar(entryId)
+        }
+    }
+
+    fun requestDelete(show: Boolean) {
+        _confirmDelete.value = show
+    }
+
+    fun delete(onDeleted: () -> Unit) {
+        viewModelScope.launch {
+            repository.deleteEntry(entryId)
+            onDeleted()
+        }
+    }
+
+    fun photoFile(relativeName: String): File = repository.getPhotoFile(relativeName)
+}
+
+class EntryDetailScreen(
+    sealedActivity: SealedLightActivity,
+    private val entryId: Long,
+) : LightScreen<Unit, EntryDetailViewModel>(sealedActivity) {
+
+    private val repository = JournalRepository.getInstance(
+        dbProvider = {
+            lightContext.buildDatabase(
+                JournalDatabase::class.java,
+                JournalRepository.DATABASE_NAME,
+            ) {
+                fallbackToDestructiveMigration(true)
+            }
+        },
+        filesDir = lightContext.filesDir,
+    )
+
+    override val viewModelClass: Class<EntryDetailViewModel>
+        get() = EntryDetailViewModel::class.java
+
+    override fun createViewModel() = EntryDetailViewModel(repository, entryId)
+
+    @Composable
+    override fun Content() {
+        val themeColors by LightThemeController.colors.collectAsState()
+        val entry by viewModel.entry.collectAsState()
+        val confirmDelete by viewModel.confirmDelete.collectAsState()
+        var zoomedPhotoName by remember { mutableStateOf<String?>(null) }
+
+        LightTheme(colors = themeColors) {
+            val content = LightThemeTokens.colors.content
+            val bg = LightThemeTokens.colors.background
+            val sidePad = 1.5f.gridUnitsAsDp()
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(bg)
+                    .swipeToBack {
+                        if (zoomedPhotoName != null) {
+                            zoomedPhotoName = null
+                        } else {
+                            goBack()
+                        }
+                    },
+            ) {
+                if (zoomedPhotoName != null) {
+                    ZoomableJournalPhotoViewer(
+                        file = viewModel.photoFile(zoomedPhotoName!!),
+                        onClose = { zoomedPhotoName = null },
+                    )
+                } else {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        LightTopBar(
+                            leftButton = LightBarButton.LightIcon(
+                                icon = LightIcons.BACK,
+                                onClick = { goBack() },
+                            ),
+                            center = LightTopBarCenter.Text("Entry"),
+                            rightButton = LightBarButton.LightIcon(
+                                icon = if (entry?.starred == true) LightIcons.STAR else LightIcons.STAR_OUTLINE,
+                                onClick = { viewModel.toggleStar() },
+                            ),
+                            modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
+                        )
+
+                        val current = entry
+                        if (current == null) {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                LightText(text = "Loading entry...", variant = LightTextVariant.Detail, lighten = true)
+                            }
+                        } else {
+                            val dateFmt = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.US)
+                            val timeFmt = SimpleDateFormat("h:mm a", Locale.US)
+
+                            LightScrollView(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .padding(start = sidePad),
+                            ) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                LightText(
+                                    text = "${dateFmt.format(current.createdAtEpochMs)} • ${timeFmt.format(current.createdAtEpochMs)}",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                if (current.title.isNotBlank()) {
+                                    LightText(
+                                        text = current.title,
+                                        variant = LightTextVariant.Title,
+                                        modifier = Modifier.padding(end = sidePad, top = 6.dp),
+                                    )
+                                }
+
+                                // Context Strip (Location, Weather, Mood, Circumstances)
+                                val metaLines = listOfNotNull(
+                                    current.locationName.takeIf { it.isNotBlank() },
+                                    current.weatherSummary.takeIf { it.isNotBlank() },
+                                    current.mood.takeIf { it != JournalMood.NONE }?.let { "Mood: ${it.label}" },
+                                    current.circumstances.takeIf { it.isNotBlank() },
+                                )
+                                if (metaLines.isNotEmpty()) {
+                                    LightText(
+                                        text = metaLines.joinToString(" • "),
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        modifier = Modifier.padding(end = sidePad, top = 6.dp),
+                                    )
+                                }
+
+                                if (current.promptUsed.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(end = sidePad)
+                                            .border(1.dp, content.copy(alpha = 0.3f), RoundedCornerShape(5.dp))
+                                            .padding(8.dp),
+                                    ) {
+                                        LightText(text = "PROMPT", variant = LightTextVariant.Detail, lighten = true)
+                                        LightText(text = current.promptUsed, variant = LightTextVariant.Detail)
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(12.dp))
+                                if (current.body.isNotBlank()) {
+                                    LightText(
+                                        text = current.body,
+                                        variant = LightTextVariant.Paragraph,
+                                        modifier = Modifier.padding(end = sidePad),
+                                    )
+                                }
+
+                                // Attached Photos (Physical Journal Pages or Memories)
+                                if (current.photoFiles.isNotEmpty()) {
+                                    Spacer(modifier = Modifier.height(16.dp))
+                                    LightText(
+                                        text = "ATTACHED PHOTOS (${current.photoFiles.size}) — TAP TO ZOOM",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
+                                    )
+                                    current.photoFiles.forEach { fileName ->
+                                        JournalPhotoThumbnail(
+                                            file = viewModel.photoFile(fileName),
+                                            onClick = { zoomedPhotoName = fileName },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(end = sidePad, bottom = 10.dp),
+                                        )
+                                    }
+                                }
+
+                                if (current.tags.isNotEmpty()) {
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    LightText(
+                                        text = current.tags.joinToString("  ") { "#$it" },
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        modifier = Modifier.padding(end = sidePad),
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(10.dp))
+                                LightText(
+                                    text = "Source: ${current.sourceApp}",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                Spacer(modifier = Modifier.height(16.dp))
+                                HorizontalDivider(
+                                    thickness = 0.5.dp,
+                                    color = content.copy(alpha = 0.2f),
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+                                Spacer(modifier = Modifier.height(12.dp))
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = sidePad, bottom = 20.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    DetailActionBtn("Edit Entry", Modifier.weight(1f)) {
+                                        navigateTo(screenFactory = { act ->
+                                            EntryEditorScreen(act, entryId = current.id)
+                                        })
+                                    }
+                                    if (confirmDelete) {
+                                        DetailActionBtn("Confirm Delete", Modifier.weight(1f)) {
+                                            viewModel.delete { goBack() }
+                                        }
+                                    } else {
+                                        DetailActionBtn("Delete", Modifier.weight(1f)) {
+                                            viewModel.requestDelete(true)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun JournalPhotoThumbnail(
+    file: File,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var bitmap by remember(file.absolutePath) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(file.absolutePath) {
+        bitmap = withContext(Dispatchers.IO) { decodeScaledBitmap(file, maxEdge = 1080) }
+    }
+
+    Box(
+        modifier = modifier
+            .border(
+                width = 1.dp,
+                color = LightThemeTokens.colors.content.copy(alpha = 0.35f),
+                shape = RoundedCornerShape(6.dp),
+            )
+            .lightClickable(onClick = onClick)
+            .padding(4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = "Journal Photo",
+                contentScale = ContentScale.FillWidth,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else {
+            LightText(
+                text = if (file.exists()) "Loading image..." else "Image file missing",
+                variant = LightTextVariant.Detail,
+                lighten = true,
+                modifier = Modifier.padding(vertical = 24.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ZoomableJournalPhotoViewer(
+    file: File,
+    onClose: () -> Unit,
+) {
+    var bitmap by remember(file.absolutePath) { mutableStateOf<ImageBitmap?>(null) }
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+
+    LaunchedEffect(file.absolutePath) {
+        bitmap = withContext(Dispatchers.IO) { decodeScaledBitmap(file, maxEdge = 2200) }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(LightThemeTokens.colors.background),
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val newScale = (scale * zoom).coerceIn(1f, 6f)
+                            scale = newScale
+                            offset = if (newScale > 1.05f) offset + pan else Offset.Zero
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    bitmap = bmp,
+                    contentDescription = "Zoomed journal page",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        },
+                )
+            }
+        } else {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                LightText(text = "Loading high-res page...", variant = LightTextVariant.Detail, lighten = true)
+            }
+        }
+
+        // Minimal floating close + reset bar
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (scale > 1.1f) {
+                Box(
+                    modifier = Modifier
+                        .background(LightThemeTokens.colors.background.copy(alpha = 0.85f), RoundedCornerShape(5.dp))
+                        .border(1.dp, LightThemeTokens.colors.content.copy(alpha = 0.7f), RoundedCornerShape(5.dp))
+                        .lightClickable {
+                            scale = 1f
+                            offset = Offset.Zero
+                        }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    LightText(text = "Reset", variant = LightTextVariant.Detail)
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .background(LightThemeTokens.colors.background.copy(alpha = 0.85f), RoundedCornerShape(5.dp))
+                    .border(1.dp, LightThemeTokens.colors.content.copy(alpha = 0.7f), RoundedCornerShape(5.dp))
+                    .lightClickable(onClick = onClose)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                LightText(text = "Close", variant = LightTextVariant.Detail)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailActionBtn(
+    label: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .border(
+                width = 1.dp,
+                color = LightThemeTokens.colors.content.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(5.dp),
+            )
+            .lightClickable(onClick = onClick)
+            .padding(vertical = 9.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        LightText(text = label, variant = LightTextVariant.Detail)
+    }
+}
+
+internal fun decodeScaledBitmap(file: File, maxEdge: Int): ImageBitmap? {
+    if (!file.exists()) return null
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        var sample = 1
+        while (bounds.outWidth / sample > maxEdge || bounds.outHeight / sample > maxEdge) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeFile(file.absolutePath, opts)?.asImageBitmap()
+    }.getOrNull()
+}
