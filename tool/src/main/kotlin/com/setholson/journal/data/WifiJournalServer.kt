@@ -578,7 +578,7 @@ class WifiJournalServer(
     <h2>4. Voice & Handwriting Transcription Key</h2>
     <p class="sub" style="margin-bottom:10px;">Status: <strong id="tCurrent">__TRANSCRIPTION_STATUS__</strong><br/>Stored only on your Light Phone. Gemini (aistudio.google.com) offers a free tier and transcribes both voice memos and handwritten notebook photos.</p>
     <select id="tProvider">
-      <option value="GEMINI">Google Gemini (gemini-2.5-flash)</option>
+      <option value="GEMINI">Google Gemini (3.8 Flash+)</option>
       <option value="OPENAI">OpenAI (Whisper + GPT-4o-mini)</option>
     </select>
     <input type="password" id="tKey" placeholder="Paste API key (leave blank + Save to clear)" />

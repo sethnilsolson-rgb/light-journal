@@ -1,5 +1,6 @@
 package com.setholson.journal.data
 
+import com.setholson.journal.model.BreathingPattern
 import com.setholson.journal.model.JournalSettings
 import com.thelightphone.sdk.LightVibrationUsage
 import com.thelightphone.sdk.LightVibrationWaveform
@@ -32,9 +33,25 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
- * Process-scoped Meditation Timer backed by Light SDK Detached Audio (`LightAudioService`).
- * Continues running seamlessly when the phone screen is locked, then chimes and/or vibrates
- * on completion via LightVibrator (Alarm usage) and logs the mindfulness session.
+ * A single timed segment inside a screen-off meditation or breathing→meditation routine.
+ * [breathCue] triggers a distinct LightVibrator pulse when the segment begins, even while
+ * the phone screen is locked.
+ */
+data class MeditationQueueSegment(
+    val durationSec: Int,
+    val phaseLabel: String,
+    val breathCue: String? = null, // "Inhale", "Hold", "Exhale", "TRANSITION", or null
+)
+
+/**
+ * Process-scoped Meditation Timer & Custom Breathing-to-Meditation Routine Controller
+ * backed by Light SDK Detached Audio (`LightAudioService`).
+ *
+ * Continues running seamlessly when the phone screen is turned off:
+ * - Fires distinct `LightVibrator` (`LightVibrationUsage.Alarm`) breath-phase pulses
+ *   during breathing cycles.
+ * - Transitions gently into silent meditation.
+ * - Chimes and/or vibrates on completion and logs the mindfulness session.
  */
 object MeditationTimerController {
 
@@ -55,12 +72,20 @@ object MeditationTimerController {
     private val _isCompleted = MutableStateFlow(false)
     val isCompleted: StateFlow<Boolean> = _isCompleted.asStateFlow()
 
+    private val _activePhaseLabel = MutableStateFlow("")
+    val activePhaseLabel: StateFlow<String> = _activePhaseLabel.asStateFlow()
+
+    private val _isCustomSession = MutableStateFlow(false)
+    val isCustomSession: StateFlow<Boolean> = _isCustomSession.asStateFlow()
+
     private var player: LightAudioPlayer? = null
     private var monitorJob: Job? = null
     private var stopAfterChimeJob: Job? = null
     private var activePlannedSeconds: Int = 5 * 60
+    private var activeSessionTitle: String = "Meditation"
     private var endItemIndex: Int = -1
-    private var queueSegmentDurationsSec: List<Int> = emptyList()
+    private var activeSegments: List<MeditationQueueSegment> = emptyList()
+    private var lastCuedSegmentIndex: Int = -1
     private var activeSettings: JournalSettings = JournalSettings()
     private val completionHandled = AtomicBoolean(false)
 
@@ -76,6 +101,26 @@ object MeditationTimerController {
     private val pauseCueWaveform = LightVibrationWaveform(
         durations = listOf(75.milliseconds),
         amplitudes = vibrationAmplitudesOf(165),
+    )
+
+    private val inhaleCueWaveform = LightVibrationWaveform(
+        durations = listOf(85.milliseconds, 55.milliseconds, 115.milliseconds),
+        amplitudes = vibrationAmplitudesOf(180, 0, 225),
+    )
+
+    private val holdCueWaveform = LightVibrationWaveform(
+        durations = listOf(65.milliseconds),
+        amplitudes = vibrationAmplitudesOf(160),
+    )
+
+    private val exhaleCueWaveform = LightVibrationWaveform(
+        durations = listOf(155.milliseconds),
+        amplitudes = vibrationAmplitudesOf(185),
+    )
+
+    private val transitionCueWaveform = LightVibrationWaveform(
+        durations = listOf(130.milliseconds, 90.milliseconds, 130.milliseconds),
+        amplitudes = vibrationAmplitudesOf(205, 0, 205),
     )
 
     private val alarmFinishWaveform = LightVibrationWaveform(
@@ -120,6 +165,117 @@ object MeditationTimerController {
         stopAndResetInternal(newMinutes = minutes)
     }
 
+    /**
+     * Builds the ordered segment list for a breathing-then-meditation routine (pure Kotlin,
+     * deterministic, unit-tested).
+     */
+    internal fun buildSessionPlan(
+        breathPattern: BreathingPattern?,
+        breathCycles: Int,
+        meditationMinutes: Int,
+    ): List<MeditationQueueSegment> {
+        val segments = mutableListOf<MeditationQueueSegment>()
+        val cycles = if (breathPattern != null) breathCycles.coerceAtLeast(0) else 0
+        val medMins = meditationMinutes.coerceAtLeast(0)
+
+        if (breathPattern != null && cycles > 0) {
+            val phases = breathPattern.phases()
+            for (cycle in 1..cycles) {
+                for ((phaseName, seconds) in phases) {
+                    if (seconds > 0) {
+                        segments += MeditationQueueSegment(
+                            durationSec = seconds,
+                            phaseLabel = "$phaseName · $cycle/$cycles",
+                            breathCue = phaseName,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (medMins > 0) {
+            val hadBreathing = segments.isNotEmpty()
+            repeat(medMins) { idx ->
+                segments += MeditationQueueSegment(
+                    durationSec = 60,
+                    phaseLabel = "Meditating",
+                    breathCue = if (idx == 0 && hadBreathing) "TRANSITION" else null,
+                )
+            }
+        }
+
+        return segments
+    }
+
+    fun customSummaryLabel(
+        breathPattern: BreathingPattern?,
+        breathCycles: Int,
+        meditationMinutes: Int,
+    ): String {
+        val parts = mutableListOf<String>()
+        if (breathPattern != null && breathCycles > 0) {
+            parts += "${breathPattern.shortLabel} ×$breathCycles"
+        }
+        if (meditationMinutes > 0) {
+            parts += "${meditationMinutes}m"
+        }
+        return if (parts.isEmpty()) "Select time" else parts.joinToString(" → ")
+    }
+
+    /**
+     * Starts a 1-tap custom routine (breathing cycles followed seamlessly by silent meditation)
+     * that keeps running when the user locks their phone immediately after tapping Start.
+     */
+    fun startCustomSession(
+        sealedActivity: SealedLightActivity,
+        lightContext: SealedLightContext,
+        repository: JournalRepository,
+        settings: JournalSettings,
+        breathPattern: BreathingPattern?,
+        breathCycles: Int,
+        meditationMinutes: Int,
+    ) {
+        attachContext(sealedActivity, lightContext, repository)
+        activeSettings = settings
+
+        val plan = buildSessionPlan(breathPattern, breathCycles, meditationMinutes)
+        if (plan.isEmpty()) return
+
+        val totalSec = plan.sumOf { it.durationSec }
+        val summary = customSummaryLabel(breathPattern, breathCycles, meditationMinutes)
+
+        _isCustomSession.value = true
+        activePlannedSeconds = totalSec
+        activeSessionTitle = summary
+        _activePhaseLabel.value = plan.first().phaseLabel
+        _remainingSeconds.value = totalSec
+        _isCompleted.value = false
+        _isRunning.value = true
+        completionHandled.set(false)
+        lastCuedSegmentIndex = -1
+        stopAfterChimeJob?.cancel()
+        stopAfterChimeJob = null
+
+        // If starting with a breath phase, cue the first breath immediately; otherwise normal start buzz
+        if (activeSettings.meditationVibrate) {
+            val firstCue = plan.first().breathCue
+            if (firstCue != null) {
+                fireCue(firstCue)
+                lastCuedSegmentIndex = 0
+            } else {
+                runCatching { sealedActivity.vibrator.vibrate(startCueWaveform, LightVibrationUsage.Alarm) }
+            }
+        }
+
+        launchDetachedQueue(
+            sealedActivity = sealedActivity,
+            lightContext = lightContext,
+            segments = plan,
+            metadataTitle = summary,
+            playChimeSound = settings.meditationChimeSound,
+        )
+    }
+
     fun startOrPause(
         sealedActivity: SealedLightActivity,
         lightContext: SealedLightContext,
@@ -153,34 +309,69 @@ object MeditationTimerController {
             activePlannedSeconds = _selectedMinutes.value * 60
         }
 
+        _isCustomSession.value = false
+        activeSessionTitle = "Meditation (${_selectedMinutes.value} min)"
+        _activePhaseLabel.value = "Meditating"
         _remainingSeconds.value = totalSec
         _isCompleted.value = false
         _isRunning.value = true
         completionHandled.set(false)
+        lastCuedSegmentIndex = -1
         stopAfterChimeJob?.cancel()
         stopAfterChimeJob = null
 
+        val segments = buildPlainCountdownSegments(totalSec)
+        launchDetachedQueue(
+            sealedActivity = sealedActivity,
+            lightContext = lightContext,
+            segments = segments,
+            metadataTitle = activeSessionTitle,
+            playChimeSound = settings.meditationChimeSound,
+        )
+    }
+
+    private fun buildPlainCountdownSegments(remainingSec: Int): List<MeditationQueueSegment> {
+        val out = mutableListOf<MeditationQueueSegment>()
+        val remSec = remainingSec % 60
+        val fullMins = remainingSec / 60
+        if (remSec > 0) {
+            out += MeditationQueueSegment(durationSec = remSec, phaseLabel = "Meditating")
+        }
+        repeat(fullMins) {
+            out += MeditationQueueSegment(durationSec = 60, phaseLabel = "Meditating")
+        }
+        return out
+    }
+
+    private fun launchDetachedQueue(
+        sealedActivity: SealedLightActivity,
+        lightContext: SealedLightContext,
+        segments: List<MeditationQueueSegment>,
+        metadataTitle: String,
+        playChimeSound: Boolean,
+    ) {
         val detachedPlayer = ensureDetachedPlayer(sealedActivity)
+        val totalSec = segments.sumOf { it.durationSec }
 
         monitorJob?.cancel()
         monitorJob = scope.launch {
             val filesDir = lightContext.filesDir
-            val (items, segmentSecs) = withContext(Dispatchers.IO) {
-                buildCountdownQueue(
+            val items = withContext(Dispatchers.IO) {
+                materializeAudioQueue(
                     filesDir = filesDir,
-                    remainingSec = totalSec,
-                    sessionLabelMinutes = _selectedMinutes.value,
-                    playChimeSound = settings.meditationChimeSound,
+                    segments = segments,
+                    metadataTitle = metadataTitle,
+                    playChimeSound = playChimeSound,
                 )
             }
             if (!isActive || !_isRunning.value) return@launch
 
-            queueSegmentDurationsSec = segmentSecs
+            activeSegments = segments
             endItemIndex = items.lastIndex
 
             val ready = detachedPlayer.awaitReady()
             if (!ready || !isActive || !_isRunning.value) {
-                runWallClockFallback(totalSec)
+                runWallClockFallback(segments)
                 return@launch
             }
 
@@ -192,6 +383,15 @@ object MeditationTimerController {
                 detachedPlayer.currentMediaItemIndex.collect { idx ->
                     if (endItemIndex >= 0 && idx >= endItemIndex) {
                         handleCompletion(playChimeSound = activeSettings.meditationChimeSound)
+                    } else if (idx in activeSegments.indices) {
+                        val seg = activeSegments[idx]
+                        _activePhaseLabel.value = seg.phaseLabel
+                        if (idx != lastCuedSegmentIndex) {
+                            lastCuedSegmentIndex = idx
+                            if (activeSettings.meditationVibrate && seg.breathCue != null) {
+                                fireCue(seg.breathCue)
+                            }
+                        }
                     }
                 }
             }
@@ -209,12 +409,14 @@ object MeditationTimerController {
                         break
                     }
 
-                    if (idx in queueSegmentDurationsSec.indices) {
+                    if (idx in activeSegments.indices) {
+                        val seg = activeSegments[idx]
+                        _activePhaseLabel.value = seg.phaseLabel
                         val elapsedInCurrentSec = (detachedPlayer.positionMs.value / 1000L).toInt()
-                        val remInCurrent = (queueSegmentDurationsSec[idx] - elapsedInCurrentSec).coerceAtLeast(0)
+                        val remInCurrent = (seg.durationSec - elapsedInCurrentSec).coerceAtLeast(0)
                         var remAfter = 0
-                        for (i in (idx + 1) until queueSegmentDurationsSec.size) {
-                            remAfter += queueSegmentDurationsSec[i]
+                        for (i in (idx + 1) until activeSegments.size) {
+                            remAfter += activeSegments[i].durationSec
                         }
                         _remainingSeconds.value = (remInCurrent + remAfter).coerceAtLeast(0)
                     }
@@ -229,11 +431,24 @@ object MeditationTimerController {
                         graceTicks = 0
                     }
 
-                    delay(500L)
+                    delay(350L)
                 }
             } finally {
                 transitionWatcher.cancel()
             }
+        }
+    }
+
+    private fun fireCue(cue: String) {
+        val wf = when (cue) {
+            "Inhale" -> inhaleCueWaveform
+            "Exhale" -> exhaleCueWaveform
+            "Hold" -> holdCueWaveform
+            "TRANSITION" -> transitionCueWaveform
+            else -> return
+        }
+        runCatching {
+            latestVibrator?.vibrate(wf, LightVibrationUsage.Alarm)
         }
     }
 
@@ -259,8 +474,11 @@ object MeditationTimerController {
         _remainingSeconds.value = newMinutes * 60
         _isRunning.value = false
         _isCompleted.value = false
+        _isCustomSession.value = false
+        _activePhaseLabel.value = ""
         endItemIndex = -1
-        queueSegmentDurationsSec = emptyList()
+        lastCuedSegmentIndex = -1
+        activeSegments = emptyList()
         runCatching {
             player?.stop()
             player?.setMediaQueue(emptyList())
@@ -287,17 +505,23 @@ object MeditationTimerController {
         return created
     }
 
-    private suspend fun runWallClockFallback(totalSec: Int) {
-        val endMs = System.currentTimeMillis() + totalSec * 1000L
-        while (true) {
-            val left = ((endMs - System.currentTimeMillis() + 500L) / 1000L).toInt().coerceAtLeast(0)
-            _remainingSeconds.value = left
-            if (left <= 0) {
-                handleCompletion(playChimeSound = false)
-                break
+    private suspend fun runWallClockFallback(segments: List<MeditationQueueSegment>) {
+        var remaining = segments.sumOf { it.durationSec }
+        for ((idx, seg) in segments.withIndex()) {
+            _activePhaseLabel.value = seg.phaseLabel
+            if (idx != lastCuedSegmentIndex) {
+                lastCuedSegmentIndex = idx
+                if (activeSettings.meditationVibrate && seg.breathCue != null) {
+                    fireCue(seg.breathCue)
+                }
             }
-            delay(500L)
+            repeat(seg.durationSec) {
+                _remainingSeconds.value = remaining
+                delay(1000L)
+                remaining = (remaining - 1).coerceAtLeast(0)
+            }
         }
+        handleCompletion(playChimeSound = false)
     }
 
     private fun handleCompletion(playChimeSound: Boolean) {
@@ -306,6 +530,7 @@ object MeditationTimerController {
         _remainingSeconds.value = 0
         _isRunning.value = false
         _isCompleted.value = true
+        _activePhaseLabel.value = "Complete"
 
         val plannedMins = (activePlannedSeconds / 60).coerceAtLeast(1)
         val title = "Meditation Complete"
@@ -320,7 +545,8 @@ object MeditationTimerController {
         if (repo != null) {
             scope.launch {
                 runCatching {
-                    repo.logWellnessSession("Meditation", activePlannedSeconds)
+                    val kind = if (_isCustomSession.value) "Custom Routine" else "Meditation"
+                    repo.logWellnessSession(kind, activePlannedSeconds, activeSessionTitle)
                     val cur = repo.getSettings()
                     repo.saveSettings(
                         cur.copy(
@@ -345,52 +571,37 @@ object MeditationTimerController {
         }
     }
 
-    private fun buildCountdownQueue(
+    private fun materializeAudioQueue(
         filesDir: File,
-        remainingSec: Int,
-        sessionLabelMinutes: Int,
+        segments: List<MeditationQueueSegment>,
+        metadataTitle: String,
         playChimeSound: Boolean,
-    ): Pair<List<LightAudioItem>, List<Int>> {
+    ): List<LightAudioItem> {
         val items = mutableListOf<LightAudioItem>()
-        val segmentSecs = mutableListOf<Int>()
+        val ts = System.currentTimeMillis()
+        val cachedFiles = mutableMapOf<Int, File>()
 
-        val remSec = remainingSec % 60
-        val fullMins = remainingSec / 60
-
-        if (remSec > 0) {
-            val remFile = WellnessAudioSynth.ensureSilenceWav(
-                filesDir = filesDir,
-                durationSec = remSec,
-                fileName = "silence_rem_${remSec}s.wav",
-            )
+        for ((idx, seg) in segments.withIndex()) {
+            val wavFile = cachedFiles.getOrPut(seg.durationSec) {
+                val fileName = if (seg.durationSec == 60) {
+                    "silence_60s_v1.wav"
+                } else {
+                    "silence_seg_${seg.durationSec}s.wav"
+                }
+                WellnessAudioSynth.ensureSilenceWav(
+                    filesDir = filesDir,
+                    durationSec = seg.durationSec,
+                    fileName = fileName,
+                )
+            }
             items += LightAudioItem(
-                id = "med_rem_${remSec}_${System.currentTimeMillis()}",
-                source = LightAudioSource.FileSource(remFile),
+                id = "med_seg_${idx}_${seg.durationSec}_$ts",
+                source = LightAudioSource.FileSource(wavFile),
                 metadata = LightMediaMetadata(
-                    title = "Meditation ($sessionLabelMinutes min)",
-                    artist = "Journal",
+                    title = metadataTitle,
+                    artist = seg.phaseLabel,
                 ),
             )
-            segmentSecs += remSec
-        }
-
-        if (fullMins > 0) {
-            val minuteFile = WellnessAudioSynth.ensureSilenceWav(
-                filesDir = filesDir,
-                durationSec = 60,
-                fileName = "silence_60s_v1.wav",
-            )
-            repeat(fullMins) { idx ->
-                items += LightAudioItem(
-                    id = "med_min_${idx}_${System.currentTimeMillis()}",
-                    source = LightAudioSource.FileSource(minuteFile),
-                    metadata = LightMediaMetadata(
-                        title = "Meditation ($sessionLabelMinutes min)",
-                        artist = "Journal",
-                    ),
-                )
-                segmentSecs += 60
-            }
         }
 
         val endFile = if (playChimeSound) {
@@ -407,6 +618,6 @@ object MeditationTimerController {
             ),
         )
 
-        return items to segmentSecs
+        return items
     }
 }

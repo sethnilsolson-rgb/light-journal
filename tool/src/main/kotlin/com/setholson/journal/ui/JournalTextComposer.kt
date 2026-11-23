@@ -1,13 +1,12 @@
 package com.setholson.journal.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -15,6 +14,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.delete
@@ -22,22 +22,24 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.thelightphone.lp3Keyboard.ui.KeyboardOptions
 import com.thelightphone.lp3Keyboard.ui.LayoutOptions
 import com.thelightphone.lp3Keyboard.ui.SpecialKey
@@ -54,9 +56,35 @@ import com.thelightphone.sdk.ui.LightThemeTokens
 import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.LocalHapticsEnabled
+import com.thelightphone.sdk.ui.designVerticalPxToDp
+import com.thelightphone.sdk.ui.designVerticalPxToSp
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.keyboard.LightEmbeddedLp3Keyboard
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.roundToInt
+
+private const val INPUT_UNDERLINE_THICKNESS_PX = 3f
+
+/**
+ * Scales a [LightThemeTokens.typography] style using LightOS's exact screen-height scaling,
+ * preserving LightOS's native typeface, weights, and line spacing so composers look 100% stock.
+ */
+@Composable
+private fun lightScaledTextStyle(base: TextStyle, color: Color): TextStyle = base.copy(
+    color = color,
+    fontSize = base.fontSize.value.designVerticalPxToSp(),
+    lineHeight = if (base.lineHeight == TextUnit.Unspecified) {
+        TextUnit.Unspecified
+    } else {
+        base.lineHeight.value.designVerticalPxToSp()
+    },
+    letterSpacing = if (base.letterSpacing == TextUnit.Unspecified) {
+        TextUnit.Unspecified
+    } else {
+        base.letterSpacing.value.designVerticalPxToSp()
+    },
+)
 
 /**
  * Keyboard callback wired directly to Compose [TextFieldState] and Light SDK's [LightVibrator]
@@ -183,11 +211,12 @@ private fun rememberJournalKeyboardViewModel(
 }
 
 /**
- * LightOS Notes & Messages-style multiline composer for Journal entries:
- * - Compact, comfortable body font (15.sp) that fits many words at once
- * - Anchored low just above the keyboard, rising naturally as you write
- * - Full vertical scrolling to read and tap-to-edit earlier paragraphs
- * - Uses "Save" (matching LightOS text tools) instead of the call-accept triangle
+ * Seamless stock LightOS Notes & Messages-style multiline composer for Journal entries:
+ * - Authentic LightOS typeface & paragraph typography ([LightThemeTokens.typography.paragraph])
+ * - Anchored cleanly above the keyboard, rising naturally as you write
+ * - Effortless vertical scrolling with tap-to-place cursor (never fights vertical scroll!)
+ * - Live draft sync via [onTextChanged] so paragraphs are never lost
+ * - Clean LightOS top bar & single "Save" bottom bar
  */
 @Composable
 fun JournalNotesComposer(
@@ -196,13 +225,15 @@ fun JournalNotesComposer(
     keyboardOptionsFlow: StateFlow<KeyboardOptions>,
     vibrator: LightVibrator,
     onSave: (String) -> Unit,
-    onBack: () -> Unit,
+    onBack: (String) -> Unit,
+    onTextChanged: (String) -> Unit = {},
     promptHint: String = "",
-    placeholder: String = "Start writing\u2026",
+    placeholder: String = "Write\u2026",
     editorKey: Any = "notes-body",
 ) {
     val colors = LightThemeTokens.colors
     val content = colors.content
+    val secondary = colors.contentSecondary
     val bg = colors.background
 
     val keyboardViewModel = rememberJournalKeyboardViewModel(
@@ -216,6 +247,13 @@ fun JournalNotesComposer(
     )
 
     val textStr = state.text.toString()
+    val currentOnTextChanged by rememberUpdatedState(onTextChanged)
+
+    // Continuously mirror every edit back into the draft so text can never be lost
+    LaunchedEffect(textStr) {
+        currentOnTextChanged(textStr)
+    }
+
     val wordCount = remember(textStr) {
         textStr.trim().takeIf { it.isNotEmpty() }?.split(Regex("\\s+"))?.size ?: 0
     }
@@ -223,20 +261,30 @@ fun JournalNotesComposer(
 
     val scrollState = rememberScrollState()
     var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var viewportHeightPx by remember { mutableIntStateOf(0) }
+    var lastTextLength by remember { mutableIntStateOf(textStr.length) }
+    var cursorVisible by remember { mutableStateOf(true) }
 
-    // Auto-scroll smoothly toward the bottom as the user writes near the end
-    LaunchedEffect(textStr.length, state.selection.min) {
-        if (state.selection.min >= (textStr.length - 2).coerceAtLeast(0)) {
-            scrollState.animateScrollTo(scrollState.maxValue)
+    // Gentle cursor blink matching stock LightOS text fields
+    LaunchedEffect(textStr, state.selection.min) {
+        cursorVisible = true
+        while (true) {
+            delay(550L)
+            cursorVisible = !cursorVisible
         }
     }
 
-    val bodyStyle = TextStyle(
-        color = content,
-        fontSize = 15.sp,
-        lineHeight = 20.sp,
-        fontWeight = FontWeight.Normal,
-    )
+    // Only auto-scroll down when text grows while typing at the end — NEVER fights scrolling up
+    LaunchedEffect(textStr.length) {
+        val grew = textStr.length > lastTextLength
+        lastTextLength = textStr.length
+        if (grew && state.selection.min >= (textStr.length - 1).coerceAtLeast(0)) {
+            scrollState.scrollTo(scrollState.maxValue)
+        }
+    }
+
+    val bodyStyle = lightScaledTextStyle(LightThemeTokens.typography.paragraph, content)
+    val sidePad = 2f.gridUnitsAsDp()
 
     Column(
         modifier = Modifier
@@ -246,26 +294,22 @@ fun JournalNotesComposer(
         LightTopBar(
             leftButton = LightBarButton.LightIcon(
                 icon = LightIcons.BACK,
-                onClick = onBack,
+                onClick = { onBack(state.text.toString()) },
             ),
             center = LightTopBarCenter.Text(topCenterText),
-            rightButton = LightBarButton.Text(
-                text = "Save",
-                onClick = { onSave(state.text.toString()) },
-            ),
-            modifier = Modifier.padding(bottom = 0.05f.gridUnitsAsDp()),
+            modifier = Modifier.padding(bottom = 0.2f.gridUnitsAsDp()),
         )
 
         if (promptHint.isNotBlank()) {
             LightText(
                 text = promptHint,
-                variant = LightTextVariant.Fine,
+                variant = LightTextVariant.Detail,
                 lighten = true,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 2.dp),
+                    .padding(horizontal = sidePad, vertical = 2.dp),
             )
         }
 
@@ -274,74 +318,98 @@ fun JournalNotesComposer(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp),
-            contentAlignment = Alignment.BottomStart,
+                .onSizeChanged { viewportHeightPx = it.height },
         ) {
-            Column(
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(scrollState)
-                    .padding(top = 6.dp, bottom = 8.dp),
+                    .fillMaxSize()
+                    .padding(start = sidePad, end = sidePad),
+                contentAlignment = Alignment.BottomStart,
             ) {
-                Box(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                textLayout?.let { layout ->
-                                    state.edit {
-                                        selection = TextRange(layout.getOffsetForPosition(down.position))
-                                    }
-                                }
-                                drag(down.id) { change ->
-                                    textLayout?.let { layout ->
-                                        state.edit {
-                                            selection = TextRange(layout.getOffsetForPosition(change.position))
-                                        }
-                                    }
-                                    change.consume()
-                                }
-                            }
-                        },
+                        .verticalScroll(scrollState)
+                        .padding(top = 6.dp, bottom = 8.dp),
                 ) {
-                    if (textStr.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pointerInput(Unit) {
+                                detectTapGestures { tapOffset ->
+                                    textLayout?.let { layout ->
+                                        val pos = layout.getOffsetForPosition(tapOffset)
+                                        state.edit { selection = TextRange(pos) }
+                                    }
+                                }
+                            },
+                    ) {
+                        if (textStr.isEmpty()) {
+                            BasicText(
+                                text = placeholder,
+                                style = bodyStyle.copy(color = secondary.copy(alpha = 0.65f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                         BasicText(
-                            text = placeholder,
-                            style = bodyStyle.copy(color = content.copy(alpha = 0.42f)),
+                            text = textStr,
+                            style = bodyStyle,
+                            onTextLayout = { textLayout = it },
+                            softWrap = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        if (cursorVisible) {
+                            textLayout?.let { layout ->
+                                val cursorPos = state.selection.min.coerceIn(0, layout.layoutInput.text.length)
+                                val rect = layout.getCursorRect(cursorPos)
+                                Box(
+                                    modifier = Modifier
+                                        .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
+                                        .width(2.dp)
+                                        .height(with(LocalDensity.current) { rect.height.toDp().coerceAtLeast(16.dp) })
+                                        .background(content),
+                                )
+                            }
+                        }
                     }
-                    BasicText(
-                        text = textStr,
-                        style = bodyStyle,
-                        onTextLayout = { textLayout = it },
-                        softWrap = true,
-                        modifier = Modifier.fillMaxWidth(),
+                }
+            }
+
+            // Minimal LightOS-style vertical scroll thumb when entry spans multiple screens
+            if (scrollState.maxValue > 0 && viewportHeightPx > 0) {
+                val totalContentPx = viewportHeightPx + scrollState.maxValue
+                val thumbFraction = (viewportHeightPx.toFloat() / totalContentPx.toFloat()).coerceIn(0.14f, 0.85f)
+                val thumbHeightPx = (viewportHeightPx * thumbFraction).roundToInt()
+                val travelPx = (viewportHeightPx - thumbHeightPx).coerceAtLeast(0)
+                val progress = scrollState.value.toFloat() / scrollState.maxValue.toFloat()
+                val thumbTopPx = (travelPx * progress).roundToInt()
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 5.dp)
+                        .fillMaxHeight()
+                        .width(2.5.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .offset { IntOffset(0, thumbTopPx) }
+                            .width(2.5.dp)
+                            .height(with(LocalDensity.current) { thumbHeightPx.toDp() })
+                            .background(content.copy(alpha = 0.55f), RoundedCornerShape(2.dp)),
                     )
-                    textLayout?.let { layout ->
-                        val cursorPos = state.selection.min.coerceIn(0, layout.layoutInput.text.length)
-                        val rect = layout.getCursorRect(cursorPos)
-                        Box(
-                            modifier = Modifier
-                                .offset { IntOffset(rect.left.toInt(), rect.top.toInt()) }
-                                .width(2.dp)
-                                .height(with(LocalDensity.current) { rect.height.toDp().coerceAtLeast(16.dp) })
-                                .background(content),
-                        )
-                    }
                 }
             }
         }
 
-        // Subtle baseline rule directly above the keyboard
+        // Crisp stock LightOS underline rule directly above the keyboard
         Spacer(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp)
-                .height(1.dp)
-                .background(content.copy(alpha = 0.45f)),
+                .padding(horizontal = sidePad)
+                .height(INPUT_UNDERLINE_THICKNESS_PX.designVerticalPxToDp())
+                .background(content),
         )
+        Spacer(modifier = Modifier.height(0.35f.gridUnitsAsDp()))
 
         LightEmbeddedLp3Keyboard(
             viewModel = keyboardViewModel,
@@ -363,9 +431,10 @@ fun JournalNotesComposer(
 /**
  * Centered / above-keyboard single-line text composer for Search, Title, Location,
  * Weather, Date, and Tags:
- * - Positioned comfortably in the lower-center right above the keyboard (not way up top)
- * - Clean 19.sp font with horizontal scrolling so long phrases stay readable
- * - Uses clear text labels ("Save" / "Search") matching LightOS text conventions
+ * - Authentic LightOS typeface ([LightThemeTokens.typography.copy])
+ * - Positioned comfortably in the lower-center right above the keyboard
+ * - Clean horizontal scrolling with tap-to-place cursor
+ * - Uses clear text labels ("Save" / "Search") matching LightOS text tools
  */
 @Composable
 fun JournalCenteredInputComposer(
@@ -382,6 +451,7 @@ fun JournalCenteredInputComposer(
 ) {
     val colors = LightThemeTokens.colors
     val content = colors.content
+    val secondary = colors.contentSecondary
     val bg = colors.background
 
     val keyboardViewModel = rememberJournalKeyboardViewModel(
@@ -399,15 +469,11 @@ fun JournalCenteredInputComposer(
     var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
 
     LaunchedEffect(textStr.length) {
-        horizScroll.animateScrollTo(horizScroll.maxValue)
+        horizScroll.scrollTo(horizScroll.maxValue)
     }
 
-    val inputStyle = TextStyle(
-        color = content,
-        fontSize = 19.sp,
-        lineHeight = 24.sp,
-        fontWeight = FontWeight.Normal,
-    )
+    val inputStyle = lightScaledTextStyle(LightThemeTokens.typography.copy, content)
+    val sidePad = 2f.gridUnitsAsDp()
 
     Column(
         modifier = Modifier
@@ -428,7 +494,7 @@ fun JournalCenteredInputComposer(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 2f.gridUnitsAsDp()),
+                .padding(horizontal = sidePad),
         ) {
             Spacer(modifier = Modifier.weight(1.25f))
 
@@ -437,20 +503,10 @@ fun JournalCenteredInputComposer(
                     .fillMaxWidth()
                     .horizontalScroll(horizScroll)
                     .pointerInput(Unit) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
+                        detectTapGestures { tapOffset ->
                             textLayout?.let { layout ->
-                                state.edit {
-                                    selection = TextRange(layout.getOffsetForPosition(down.position))
-                                }
-                            }
-                            drag(down.id) { change ->
-                                textLayout?.let { layout ->
-                                    state.edit {
-                                        selection = TextRange(layout.getOffsetForPosition(change.position))
-                                    }
-                                }
-                                change.consume()
+                                val pos = layout.getOffsetForPosition(tapOffset)
+                                state.edit { selection = TextRange(pos) }
                             }
                         }
                     },
@@ -458,7 +514,7 @@ fun JournalCenteredInputComposer(
                 if (textStr.isEmpty() && placeholder.isNotBlank()) {
                     BasicText(
                         text = placeholder,
-                        style = inputStyle.copy(color = content.copy(alpha = 0.4f)),
+                        style = inputStyle.copy(color = secondary.copy(alpha = 0.65f)),
                         maxLines = 1,
                         softWrap = false,
                     )
@@ -475,7 +531,7 @@ fun JournalCenteredInputComposer(
                     val rect = layout.getCursorRect(cursorPos)
                     Box(
                         modifier = Modifier
-                            .offset { IntOffset(rect.left.toInt(), rect.top.toInt()) }
+                            .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
                             .width(2.dp)
                             .height(with(LocalDensity.current) { rect.height.toDp().coerceAtLeast(20.dp) })
                             .background(content),
@@ -483,11 +539,11 @@ fun JournalCenteredInputComposer(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(0.5f.gridUnitsAsDp()))
             Spacer(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(1.5.dp)
+                    .height(INPUT_UNDERLINE_THICKNESS_PX.designVerticalPxToDp())
                     .background(content),
             )
 

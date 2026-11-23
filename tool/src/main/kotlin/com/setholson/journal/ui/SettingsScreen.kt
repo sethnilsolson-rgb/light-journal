@@ -214,9 +214,7 @@ class SettingsScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(bg)
-                    .swipeToBack {
-                        if (editorMode != null) viewModel.closeEditor() else goBack()
-                    },
+                    .then(if (editorMode == null) Modifier.swipeToBack { goBack() } else Modifier),
             ) {
                 when (editorMode) {
                     SettingsEditorMode.CITY_SEARCH -> {

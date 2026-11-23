@@ -77,6 +77,7 @@ class WellnessViewModel(
     val remainingSeconds: StateFlow<Int> = MeditationTimerController.remainingSeconds
     val timerRunning: StateFlow<Boolean> = MeditationTimerController.isRunning
     val timerCompleted: StateFlow<Boolean> = MeditationTimerController.isCompleted
+    val activePhaseLabel: StateFlow<String> = MeditationTimerController.activePhaseLabel
 
     val alarmRinging: StateFlow<Boolean> = ReminderAlarmController.isRinging
 
@@ -172,6 +173,41 @@ class WellnessViewModel(
         if (turningOn) {
             MeditationTimerController.pulseTestBuzz(sealedActivity.vibrator)
         }
+    }
+
+    // ---- Custom Meditation Routine (Breathing -> Timer) ----
+
+    fun setCustomBreathPattern(patternName: String) {
+        runCatching { sealedActivity.vibrator.click() }
+        updateSettings { it.copy(customBreathPattern = patternName) }
+    }
+
+    fun stepCustomBreathCycles(delta: Int) {
+        runCatching { sealedActivity.vibrator.click() }
+        updateSettings { s ->
+            s.copy(customBreathCycles = (s.customBreathCycles + delta).coerceIn(1, 20))
+        }
+    }
+
+    fun setCustomMeditationMinutes(mins: Int) {
+        runCatching { sealedActivity.vibrator.click() }
+        updateSettings { it.copy(customMeditationMinutes = mins) }
+    }
+
+    fun startCustomRoutine() {
+        val s = _settings.value
+        val pat = BreathingPattern.fromIdOrNull(s.customBreathPattern)
+        val cycles = if (pat != null) s.customBreathCycles else 0
+        if (cycles == 0 && s.customMeditationMinutes == 0) return
+        MeditationTimerController.startCustomSession(
+            sealedActivity = sealedActivity,
+            lightContext = lightContext,
+            repository = repository,
+            settings = s,
+            breathPattern = pat,
+            breathCycles = cycles,
+            meditationMinutes = s.customMeditationMinutes,
+        )
     }
 
     // ---- Guided Breathing ----
@@ -344,6 +380,7 @@ class WellnessScreen(
         val remainingSec by viewModel.remainingSeconds.collectAsState()
         val timerRunning by viewModel.timerRunning.collectAsState()
         val timerCompleted by viewModel.timerCompleted.collectAsState()
+        val activePhaseLabel by viewModel.activePhaseLabel.collectAsState()
         val alarmRinging by viewModel.alarmRinging.collectAsState()
         val pattern by viewModel.pattern.collectAsState()
         val breathActive by viewModel.breathingActive.collectAsState()
@@ -438,7 +475,11 @@ class WellnessScreen(
                                         if (timerCompleted || timerRunning) {
                                             Spacer(modifier = Modifier.height(6.dp))
                                             LightText(
-                                                text = if (timerCompleted) "Complete" else "Running",
+                                                text = when {
+                                                    timerCompleted -> "Complete"
+                                                    activePhaseLabel.isNotBlank() -> activePhaseLabel
+                                                    else -> "Running"
+                                                },
                                                 variant = LightTextVariant.Detail,
                                                 lighten = true,
                                             )
@@ -526,6 +567,157 @@ class WellnessScreen(
                                         onClick = { viewModel.toggleMeditationVibrate() },
                                         modifier = Modifier.weight(1f),
                                     )
+                                }
+
+                                // Custom Routine: Breathing cycles -> Silent Meditation Timer (1-tap start)
+                                Spacer(modifier = Modifier.height(14.dp))
+                                val customPat = BreathingPattern.fromIdOrNull(settings.customBreathPattern)
+                                val customCycles = if (customPat != null) settings.customBreathCycles else 0
+                                val customSummary = MeditationTimerController.customSummaryLabel(
+                                    breathPattern = customPat,
+                                    breathCycles = customCycles,
+                                    meditationMinutes = settings.customMeditationMinutes,
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = sidePad)
+                                        .border(1.dp, content.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+                                        .padding(10.dp),
+                                ) {
+                                    LightText(
+                                        text = "CUSTOM ROUTINE",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+
+                                    // Breathing pattern selector
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        val breathOptions = listOf("NONE" to "No Breath") +
+                                            BreathingPattern.entries.map { it.name to it.shortLabel }
+                                        breathOptions.forEach { (id, label) ->
+                                            val sel = settings.customBreathPattern.equals(id, ignoreCase = true)
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .background(if (sel) content else bg, RoundedCornerShape(4.dp))
+                                                    .border(
+                                                        1.dp,
+                                                        content.copy(alpha = if (sel) 1f else 0.45f),
+                                                        RoundedCornerShape(4.dp),
+                                                    )
+                                                    .lightClickable { viewModel.setCustomBreathPattern(id) }
+                                                    .padding(vertical = 6.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = label,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                                    color = if (sel) bg else content,
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Cycle count stepper (shown when a breathing pattern is active)
+                                    if (customPat != null) {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = "Cycles",
+                                                fontSize = 12.sp,
+                                                color = content.copy(alpha = 0.78f),
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .border(1.dp, content.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+                                                    .lightClickable { viewModel.stepCustomBreathCycles(-1) }
+                                                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(text = "−", fontSize = 13.sp, color = content)
+                                            }
+                                            Text(
+                                                text = "${settings.customBreathCycles}",
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = content,
+                                                modifier = Modifier.padding(horizontal = 6.dp),
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .border(1.dp, content.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+                                                    .lightClickable { viewModel.stepCustomBreathCycles(1) }
+                                                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(text = "+", fontSize = 13.sp, color = content)
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    // Timer duration selector for custom routine
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        listOf(0, 2, 5, 10, 15, 20, 30).forEach { m ->
+                                            val sel = settings.customMeditationMinutes == m
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .background(if (sel) content else bg, RoundedCornerShape(4.dp))
+                                                    .border(
+                                                        1.dp,
+                                                        content.copy(alpha = if (sel) 1f else 0.45f),
+                                                        RoundedCornerShape(4.dp),
+                                                    )
+                                                    .lightClickable { viewModel.setCustomMeditationMinutes(m) }
+                                                    .padding(vertical = 6.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = if (m == 0) "0m" else "${m}m",
+                                                    fontSize = 11.sp,
+                                                    color = if (sel) bg else content,
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    val canStartCustom = customCycles > 0 || settings.customMeditationMinutes > 0
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(
+                                                if (canStartCustom) content else content.copy(alpha = 0.25f),
+                                                RoundedCornerShape(5.dp),
+                                            )
+                                            .lightClickable {
+                                                if (canStartCustom) viewModel.startCustomRoutine()
+                                            }
+                                            .padding(vertical = 11.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = if (canStartCustom) "Start · $customSummary" else "Select Routine",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = bg,
+                                        )
+                                    }
                                 }
 
                                 if (timerCompleted) {

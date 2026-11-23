@@ -145,9 +145,7 @@ class JournalSearchScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(bg)
-                    .swipeToBack {
-                        if (isEditing) viewModel.closeEditor() else goBack()
-                    },
+                    .then(if (!isEditing) Modifier.swipeToBack { goBack() } else Modifier),
             ) {
                 if (isEditing) {
                     JournalCenteredInputComposer(

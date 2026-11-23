@@ -260,6 +260,12 @@ class EntryEditorViewModel(
         _activeField.value = null
     }
 
+    fun updateBodyDraft(raw: String) {
+        if (_draft.value.body != raw) {
+            _draft.value = _draft.value.copy(body = raw)
+        }
+    }
+
     fun submitField(raw: String) {
         val field = _activeField.value ?: return
         _activeField.value = null
@@ -655,14 +661,13 @@ class EntryEditorScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(bg)
-                    .swipeToBack {
-                        when {
-                            showVoiceRecorder -> viewModel.closeVoiceRecorder()
-                            showAlbumPicker -> viewModel.closeAlbumPicker()
-                            activeField != null -> viewModel.closeField()
-                            else -> goBack()
-                        }
-                    },
+                    .then(
+                        if (activeField == null && !showVoiceRecorder && !showAlbumPicker) {
+                            Modifier.swipeToBack { goBack() }
+                        } else {
+                            Modifier
+                        },
+                    ),
             ) {
                 val currentField = activeField
                 if (showVoiceRecorder) {
@@ -690,8 +695,9 @@ class EntryEditorScreen(
                         vibrator = sealedActivity.vibrator,
                         promptHint = draft.promptUsed,
                         placeholder = "Write\u2026",
+                        onTextChanged = { text -> viewModel.updateBodyDraft(text) },
                         onSave = { text -> viewModel.submitField(text) },
-                        onBack = { viewModel.closeField() },
+                        onBack = { text -> viewModel.submitField(text) },
                         editorKey = "journal-body-${draft.id}",
                     )
                 } else if (currentField != null) {

@@ -325,4 +325,57 @@ class JournalTest {
             com.setholson.journal.data.TranscriptionService.mergeTranscriptIntoBody("Existing note\n", "Transcribed text"),
         )
     }
+
+    @Test
+    fun selectBestGeminiModels_picksHighestFlash38PlusOverOlderAndSpecialized() {
+        val sampleModelsJson = """
+            {
+              "models": [
+                { "name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-3.8-flash-tts", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-3.8-pro", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-3.8-flash-lite", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-3.9-flash-preview", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"] }
+              ]
+            }
+        """.trimIndent()
+
+        val ordered = com.setholson.journal.data.TranscriptionService.selectBestGeminiModels(sampleModelsJson)
+        assertEquals("gemini-3.9-flash-preview", ordered[0])
+        assertEquals("gemini-3.8-flash", ordered[1])
+        assertEquals("gemini-3.8-flash-lite", ordered[2])
+        assertEquals("gemini-3.8-pro", ordered[3])
+        assertTrue(ordered.none { it.contains("tts") || it.contains("embedding") })
+    }
+
+    @Test
+    fun customMeditationPlan_chainsBreathingPhasesIntoSilentMeditation() {
+        val plan = com.setholson.journal.data.MeditationTimerController.buildSessionPlan(
+            breathPattern = com.setholson.journal.model.BreathingPattern.BOX,
+            breathCycles = 2,
+            meditationMinutes = 3,
+        )
+        // 2 cycles * 4 phases (4s each) = 8 breath segments + 3 meditation 60s segments = 11 total
+        assertEquals(11, plan.size)
+        assertEquals("Inhale · 1/2", plan[0].phaseLabel)
+        assertEquals("Inhale", plan[0].breathCue)
+        assertEquals(4, plan[0].durationSec)
+        assertEquals("Hold · 2/2", plan[7].phaseLabel)
+        // First meditation minute gets TRANSITION cue
+        assertEquals("Meditating", plan[8].phaseLabel)
+        assertEquals("TRANSITION", plan[8].breathCue)
+        assertEquals(60, plan[8].durationSec)
+        // Subsequent meditation minutes stay silent
+        assertEquals(null, plan[9].breathCue)
+        assertEquals(
+            "Box ×2 → 3m",
+            com.setholson.journal.data.MeditationTimerController.customSummaryLabel(
+                com.setholson.journal.model.BreathingPattern.BOX,
+                2,
+                3,
+            ),
+        )
+    }
 }

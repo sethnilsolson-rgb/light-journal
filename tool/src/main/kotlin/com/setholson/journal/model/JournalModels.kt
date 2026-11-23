@@ -58,6 +58,9 @@ data class JournalSettings(
     val lastReminderBannerKind: String = "",
     val transcriptionProvider: String = "GEMINI",
     val transcriptionApiKey: String = "",
+    val customBreathPattern: String = "BOX",
+    val customBreathCycles: Int = 3,
+    val customMeditationMinutes: Int = 5,
 )
 
 data class JournalEntry(
@@ -107,13 +110,29 @@ data class CitySearchResult(
 
 enum class BreathingPattern(
     val label: String,
+    val shortLabel: String,
     val subtitle: String,
     val inhaleSec: Int,
     val holdAfterInhaleSec: Int,
     val exhaleSec: Int,
     val holdAfterExhaleSec: Int,
 ) {
-    BOX("Box 4-4-4-4", "Steady focus", 4, 4, 4, 4),
-    CALM_478("Calm 4-7-8", "Relax", 4, 7, 8, 0),
-    DEEP_55("Deep 5-5", "Centering", 5, 0, 5, 0),
+    BOX("Box 4-4-4-4", "Box", "Steady focus", 4, 4, 4, 4),
+    CALM_478("Calm 4-7-8", "4-7-8", "Relax", 4, 7, 8, 0),
+    DEEP_55("Deep 5-5", "5-5", "Centering", 5, 0, 5, 0);
+
+    fun phases(): List<Pair<String, Int>> = buildList {
+        add("Inhale" to inhaleSec)
+        if (holdAfterInhaleSec > 0) add("Hold" to holdAfterInhaleSec)
+        add("Exhale" to exhaleSec)
+        if (holdAfterExhaleSec > 0) add("Hold" to holdAfterExhaleSec)
+    }
+
+    fun cycleDurationSec(): Int =
+        inhaleSec + holdAfterInhaleSec + exhaleSec + holdAfterExhaleSec
+
+    companion object {
+        fun fromIdOrNull(raw: String): BreathingPattern? =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
+    }
 }

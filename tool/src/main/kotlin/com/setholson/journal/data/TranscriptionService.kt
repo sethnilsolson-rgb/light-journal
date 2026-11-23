@@ -7,6 +7,11 @@ import com.setholson.journal.model.JournalSettings
 import com.setholson.journal.model.TranscriptionProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -161,8 +166,13 @@ object TranscriptionService {
     }
 
     // -------------------------------------------------------------------------
-    // Gemini REST API (gemini-2.5-flash with gemini-2.0-flash fallback)
+    // Gemini REST API (gemini-3.8-flash primary + live model discovery fallback)
     // -------------------------------------------------------------------------
+
+    private val PRIMARY_GEMINI_MODELS = listOf(
+        "gemini-3.8-flash",
+        "gemini-3.8-flash-lite",
+    )
 
     private fun transcribeAudioGemini(file: File, apiKey: String): TranscriptionResult {
         val mime = audioMimeType(file.name)
@@ -204,9 +214,11 @@ object TranscriptionService {
     }
 
     private fun callGeminiWithFallback(payload: JSONObject, apiKey: String): TranscriptionResult {
-        val models = listOf("gemini-2.5-flash", "gemini-2.0-flash")
+        val tried = mutableSetOf<String>()
         var lastError = "Gemini request failed."
-        for (model in models) {
+
+        fun tryModel(model: String): TranscriptionResult? {
+            if (!tried.add(model)) return null
             val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -231,13 +243,104 @@ object TranscriptionService {
                     }
                 }
                 lastError = extractApiError(raw, code)
-                // Only fall back to second model on model-not-found / temporary errors
-                if (code == 401 || code == 403) break
+                if (code == 401 || code == 403) {
+                    return TranscriptionResult.Error(lastError)
+                }
+                return null
             } finally {
                 conn.disconnect()
             }
         }
+
+        // 1. Try current Gemini 3.8 Flash models first
+        for (model in PRIMARY_GEMINI_MODELS) {
+            tryModel(model)?.let { return it }
+        }
+
+        // 2. Dynamically discover newest available Gemini Flash models for this API key
+        val discovered = discoverGeminiModels(apiKey)
+        for (model in discovered.take(4)) {
+            tryModel(model)?.let { return it }
+        }
+
         return TranscriptionResult.Error(lastError)
+    }
+
+    private fun discoverGeminiModels(apiKey: String): List<String> = runCatching {
+        val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = 20_000
+            setRequestProperty("x-goog-api-key", apiKey)
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching emptyList()
+            selectBestGeminiModels(readBody(conn))
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrDefault(emptyList())
+
+    internal fun selectBestGeminiModels(modelsJson: String): List<String> {
+        val root = runCatching { Json.parseToJsonElement(modelsJson).jsonObject }.getOrNull() ?: return emptyList()
+        val arr = runCatching { root["models"]?.jsonArray }.getOrNull() ?: return emptyList()
+        val versionRegex = Regex("""gemini-(\d+)(?:\.(\d+))?""")
+
+        data class Candidate(
+            val id: String,
+            val major: Int,
+            val minor: Int,
+            val tierScore: Int,
+            val stabilityScore: Int,
+        )
+
+        val candidates = mutableListOf<Candidate>()
+        for (elem in arr) {
+            val obj = runCatching { elem.jsonObject }.getOrNull() ?: continue
+            val fullName = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val id = fullName.removePrefix("models/").trim()
+            if (id.isEmpty() || !id.startsWith("gemini-")) continue
+
+            val methods = runCatching { obj["supportedGenerationMethods"]?.jsonArray }.getOrNull()
+            val supportsGenerate = methods?.any { m ->
+                runCatching { m.jsonPrimitive.contentOrNull }.getOrNull() == "generateContent"
+            } == true
+            if (!supportsGenerate) continue
+
+            val lower = id.lowercase(Locale.US)
+            // Skip specialized non-transcription variants
+            if (lower.contains("embedding") || lower.contains("tts") || lower.contains("imagen") ||
+                lower.contains("image") || lower.contains("robotics") || lower.contains("computer-use")
+            ) {
+                continue
+            }
+
+            val match = versionRegex.find(lower)
+            val major = match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val minor = match?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+            val tierScore = when {
+                lower.contains("flash") && !lower.contains("lite") -> 3
+                lower.contains("flash-lite") -> 2
+                lower.contains("pro") -> 1
+                else -> 0
+            }
+            val stabilityScore = when {
+                lower.contains("exp") -> 0
+                lower.contains("preview") -> 1
+                else -> 2
+            }
+            candidates += Candidate(id, major, minor, tierScore, stabilityScore)
+        }
+
+        return candidates
+            .sortedWith(
+                compareByDescending<Candidate> { it.major }
+                    .thenByDescending { it.minor }
+                    .thenByDescending { it.tierScore }
+                    .thenByDescending { it.stabilityScore }
+                    .thenBy { it.id.length },
+            )
+            .map { it.id }
     }
 
     internal fun parseGeminiText(rawJson: String): String {
