@@ -351,6 +351,30 @@ class JournalTest {
     }
 
     @Test
+    fun parseGeminiSseStream_concatenatesChunksAndSkipsThoughtParts() {
+        val sse = """
+            data: {"candidates":[{"content":{"parts":[{"text":"Let me transcribe this...","thought":true},{"text":"Good morning "}]}}]}
+
+            data: {"candidates":[{"content":{"parts":[{"text":"from the canyon."}]}}]}
+
+            data: [DONE]
+        """.trimIndent()
+
+        val parsed = com.setholson.journal.data.TranscriptionService.parseGeminiSseStream(sse)
+        assertEquals("Good morning from the canyon.", parsed)
+
+        assertEquals(null, com.setholson.journal.data.TranscriptionService.thinkingSettingForModel("gemini-3.5-transcribe"))
+        assertEquals(
+            "thinkingLevel" to "MINIMAL",
+            com.setholson.journal.data.TranscriptionService.thinkingSettingForModel("gemini-3.5-flash-lite"),
+        )
+        assertEquals(
+            "thinkingLevel" to "LOW",
+            com.setholson.journal.data.TranscriptionService.thinkingSettingForModel("gemini-3.8-flash"),
+        )
+    }
+
+    @Test
     fun customMeditationPlan_chainsBreathingPhasesIntoSilentMeditation() {
         val plan = com.setholson.journal.data.MeditationTimerController.buildSessionPlan(
             breathPattern = com.setholson.journal.model.BreathingPattern.BOX,

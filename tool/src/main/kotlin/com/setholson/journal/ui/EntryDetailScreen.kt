@@ -392,7 +392,7 @@ class EntryDetailScreen(
                                 if (current.title.isNotBlank()) {
                                     LightText(
                                         text = current.title,
-                                        variant = LightTextVariant.Title,
+                                        variant = LightTextVariant.Heading,
                                         modifier = Modifier.padding(end = sidePad, top = 6.dp),
                                     )
                                 }

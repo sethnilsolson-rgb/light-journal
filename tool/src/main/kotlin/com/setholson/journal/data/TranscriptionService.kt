@@ -8,15 +8,19 @@ import com.setholson.journal.model.TranscriptionProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.Locale
 import java.util.UUID
@@ -29,20 +33,42 @@ sealed interface TranscriptionResult {
 /**
  * Transcribes voice memos (audio -> text) and physical journal photos (handwriting/print -> text)
  * directly from the Light Phone using the user's own Gemini or OpenAI API key.
- * Zero extra dependencies (pure HttpURLConnection + Android JSONObject).
+ *
+ * Uses streaming SSE (`streamGenerateContent?alt=sse`) and low/minimal thinking levels for
+ * Gemini 3.5/3.8/4 models so transcription starts returning tokens immediately without timing out.
  */
 object TranscriptionService {
 
     private const val CONNECT_TIMEOUT_MS = 15_000
-    private const val READ_TIMEOUT_MS = 90_000
+    private const val STREAM_READ_TIMEOUT_MS = 45_000
+    private const val TEST_READ_TIMEOUT_MS = 20_000
+    private const val OPENAI_READ_TIMEOUT_MS = 90_000
     private const val MAX_AUDIO_BYTES = 18 * 1024 * 1024 // 18 MB safe inline limit
-    private const val MAX_IMAGE_EDGE = 1600
+    private const val MAX_IMAGE_EDGE = 1280
 
     private const val AUDIO_PROMPT =
         "Transcribe this voice memo accurately into clean, readable journal prose with proper punctuation and paragraph breaks. Return only the transcribed text with no preamble or commentary."
 
     private const val IMAGE_PROMPT =
         "Transcribe all handwritten or printed journal text visible in this image accurately, preserving paragraphs and line breaks where natural. Return only the transcribed text with no preamble or commentary."
+
+    // Fast, low-latency model priority lists:
+    // - gemini-3.5-transcribe: dedicated speech-to-text (zero thinking overhead)
+    // - gemini-3.5-flash-lite: ultra-fast multimodal (supports MINIMAL thinking)
+    // - gemini-3.8-flash: latest standard Flash (uses LOW thinking)
+    // - gemini-4-hydrogen: latest fast Gemini 4 model (uses LOW thinking)
+    private val AUDIO_GEMINI_MODELS = listOf(
+        "gemini-3.5-transcribe",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+    )
+
+    private val IMAGE_GEMINI_MODELS = listOf(
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+    )
 
     fun isConfigured(settings: JournalSettings): Boolean =
         settings.transcriptionApiKey.trim().isNotEmpty()
@@ -86,7 +112,7 @@ object TranscriptionService {
                 TranscriptionProvider.OPENAI -> transcribeAudioOpenAi(file, key)
             }
         }.getOrElse { err ->
-            TranscriptionResult.Error(err.message ?: "Transcription failed.")
+            TranscriptionResult.Error(friendlyNetworkError(err))
         }
     }
 
@@ -115,7 +141,7 @@ object TranscriptionService {
                 TranscriptionProvider.OPENAI -> transcribeImageOpenAi(jpegBytes, key)
             }
         }.getOrElse { err ->
-            TranscriptionResult.Error(err.message ?: "Transcription failed.")
+            TranscriptionResult.Error(friendlyNetworkError(err))
         }
     }
 
@@ -130,22 +156,25 @@ object TranscriptionService {
         runCatching {
             when (provider) {
                 TranscriptionProvider.GEMINI -> {
-                    val body = JSONObject().put(
-                        "contents",
-                        JSONArray().put(
-                            JSONObject().put(
-                                "parts",
-                                JSONArray().put(JSONObject().put("text", "Reply with OK.")),
-                            ),
+                    val contents = JSONArray().put(
+                        JSONObject().put(
+                            "parts",
+                            JSONArray().put(JSONObject().put("text", "Reply with OK.")),
                         ),
                     )
-                    callGeminiWithFallback(body, key)
+                    callGeminiStreamingWithFallback(
+                        contents = contents,
+                        apiKey = key,
+                        primaryModels = IMAGE_GEMINI_MODELS,
+                        readTimeoutMs = TEST_READ_TIMEOUT_MS,
+                        maxOutputTokens = 16,
+                    )
                 }
                 TranscriptionProvider.OPENAI -> {
                     val conn = (URL("https://api.openai.com/v1/models").openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = CONNECT_TIMEOUT_MS
-                        readTimeout = 20_000
+                        readTimeout = TEST_READ_TIMEOUT_MS
                         setRequestProperty("Authorization", "Bearer $key")
                     }
                     try {
@@ -161,18 +190,13 @@ object TranscriptionService {
                 }
             }
         }.getOrElse { err ->
-            TranscriptionResult.Error(err.message ?: "Connection failed.")
+            TranscriptionResult.Error(friendlyNetworkError(err))
         }
     }
 
     // -------------------------------------------------------------------------
-    // Gemini REST API (gemini-3.8-flash primary + live model discovery fallback)
+    // Gemini REST API (Streaming SSE + Low/Minimal Thinking + Auto-Fallback)
     // -------------------------------------------------------------------------
-
-    private val PRIMARY_GEMINI_MODELS = listOf(
-        "gemini-3.8-flash",
-        "gemini-3.8-flash-lite",
-    )
 
     private fun transcribeAudioGemini(file: File, apiKey: String): TranscriptionResult {
         val mime = audioMimeType(file.name)
@@ -187,11 +211,13 @@ object TranscriptionService {
                         .put("data", b64),
                 ),
             )
-        val body = JSONObject().put(
-            "contents",
-            JSONArray().put(JSONObject().put("parts", parts)),
+        val contents = JSONArray().put(JSONObject().put("parts", parts))
+        return callGeminiStreamingWithFallback(
+            contents = contents,
+            apiKey = apiKey,
+            primaryModels = AUDIO_GEMINI_MODELS,
+            readTimeoutMs = STREAM_READ_TIMEOUT_MS,
         )
-        return callGeminiWithFallback(body, apiKey)
     }
 
     private fun transcribeImageGemini(jpegBytes: ByteArray, apiKey: String): TranscriptionResult {
@@ -206,71 +232,135 @@ object TranscriptionService {
                         .put("data", b64),
                 ),
             )
-        val body = JSONObject().put(
-            "contents",
-            JSONArray().put(JSONObject().put("parts", parts)),
+        val contents = JSONArray().put(JSONObject().put("parts", parts))
+        return callGeminiStreamingWithFallback(
+            contents = contents,
+            apiKey = apiKey,
+            primaryModels = IMAGE_GEMINI_MODELS,
+            readTimeoutMs = STREAM_READ_TIMEOUT_MS,
         )
-        return callGeminiWithFallback(body, apiKey)
     }
 
-    private fun callGeminiWithFallback(payload: JSONObject, apiKey: String): TranscriptionResult {
+    /**
+     * Determines the fastest safe thinking setting for [modelId]:
+     * - `transcribe` models: no thinking config needed
+     * - `gemini-3.5-flash-lite` / `gemini-3.6-flash`: `thinkingLevel = MINIMAL`
+     * - `gemini-3.8-*` / `gemini-4-*`: `thinkingLevel = LOW` (MINIMAL is unsupported on 3.8 Flash)
+     * - `gemini-2.5-*`: `thinkingBudget = 0`
+     */
+    internal fun thinkingSettingForModel(modelId: String): Pair<String, Any>? {
+        val lower = modelId.lowercase(Locale.US)
+        return when {
+            lower.contains("transcribe") -> null
+            lower.startsWith("gemini-2.5") -> "thinkingBudget" to 0
+            lower.contains("3.5-flash-lite") || lower.contains("3.6-flash") -> "thinkingLevel" to "MINIMAL"
+            lower.startsWith("gemini-3") || lower.startsWith("gemini-4") -> "thinkingLevel" to "LOW"
+            else -> null
+        }
+    }
+
+    private fun buildGeminiPayload(
+        contents: JSONArray,
+        modelId: String,
+        maxOutputTokens: Int? = null,
+    ): String {
+        val root = JSONObject().put("contents", contents)
+        val genConfig = JSONObject()
+        thinkingSettingForModel(modelId)?.let { (key, value) ->
+            genConfig.put("thinkingConfig", JSONObject().put(key, value))
+        }
+        if (maxOutputTokens != null) {
+            genConfig.put("maxOutputTokens", maxOutputTokens)
+        }
+        if (genConfig.length() > 0) {
+            root.put("generationConfig", genConfig)
+        }
+        return root.toString()
+    }
+
+    private fun callGeminiStreamingWithFallback(
+        contents: JSONArray,
+        apiKey: String,
+        primaryModels: List<String>,
+        readTimeoutMs: Int,
+        maxOutputTokens: Int? = null,
+    ): TranscriptionResult {
         val tried = mutableSetOf<String>()
         var lastError = "Gemini request failed."
 
         fun tryModel(model: String): TranscriptionResult? {
             if (!tried.add(model)) return null
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                readTimeout = readTimeoutMs
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "text/event-stream")
                 setRequestProperty("x-goog-api-key", apiKey)
             }
-            try {
-                conn.outputStream.use { out ->
-                    out.write(payload.toString().toByteArray(Charsets.UTF_8))
-                }
+            return try {
+                val payloadBytes = buildGeminiPayload(contents, model, maxOutputTokens)
+                    .toByteArray(Charsets.UTF_8)
+                conn.outputStream.use { out -> out.write(payloadBytes) }
+
                 val code = conn.responseCode
-                val raw = readBody(conn)
                 if (code in 200..299) {
-                    val text = parseGeminiText(raw)
-                    return if (text.isNotBlank()) {
-                        TranscriptionResult.Success(text)
+                    val sseText = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                    val transcript = parseGeminiSseStream(sseText)
+                    if (transcript.isNotBlank()) {
+                        TranscriptionResult.Success(transcript)
                     } else {
-                        TranscriptionResult.Error("No text detected.")
+                        lastError = "No text detected."
+                        null
+                    }
+                } else {
+                    val raw = readBody(conn)
+                    lastError = extractApiError(raw, code)
+                    // Invalid key -> fail immediately instead of trying more models
+                    if (code == 401 || code == 403) {
+                        TranscriptionResult.Error(lastError)
+                    } else {
+                        null
                     }
                 }
-                lastError = extractApiError(raw, code)
-                if (code == 401 || code == 403) {
-                    return TranscriptionResult.Error(lastError)
-                }
-                return null
+            } catch (e: SocketTimeoutException) {
+                lastError = "Timed out on $model — trying next model…"
+                null
+            } catch (e: Exception) {
+                lastError = friendlyNetworkError(e)
+                null
             } finally {
                 conn.disconnect()
             }
         }
 
-        // 1. Try current Gemini 3.8 Flash models first
-        for (model in PRIMARY_GEMINI_MODELS) {
+        // 1. Try fast prioritized models first
+        for (model in primaryModels) {
             tryModel(model)?.let { return it }
         }
 
-        // 2. Dynamically discover newest available Gemini Flash models for this API key
+        // 2. Dynamically discover newest available Gemini models for this API key
         val discovered = discoverGeminiModels(apiKey)
-        for (model in discovered.take(4)) {
+        for (model in discovered.take(3)) {
             tryModel(model)?.let { return it }
         }
 
-        return TranscriptionResult.Error(lastError)
+        return TranscriptionResult.Error(
+            if (lastError.contains("trying next model")) {
+                "Request timed out. Check Wi-Fi or try a shorter clip."
+            } else {
+                lastError
+            },
+        )
     }
 
     private fun discoverGeminiModels(apiKey: String): List<String> = runCatching {
         val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = 20_000
+            readTimeout = 15_000
             setRequestProperty("x-goog-api-key", apiKey)
         }
         try {
@@ -308,9 +398,9 @@ object TranscriptionService {
             if (!supportsGenerate) continue
 
             val lower = id.lowercase(Locale.US)
-            // Skip specialized non-transcription variants
             if (lower.contains("embedding") || lower.contains("tts") || lower.contains("imagen") ||
-                lower.contains("image") || lower.contains("robotics") || lower.contains("computer-use")
+                lower.contains("image") || lower.contains("robotics") || lower.contains("computer-use") ||
+                lower.contains("live") || lower.contains("omni")
             ) {
                 continue
             }
@@ -319,9 +409,11 @@ object TranscriptionService {
             val major = match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
             val minor = match?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
             val tierScore = when {
-                lower.contains("flash") && !lower.contains("lite") -> 3
-                lower.contains("flash-lite") -> 2
-                lower.contains("pro") -> 1
+                lower.contains("hydrogen") -> 4
+                lower.contains("flash-lite") -> 3
+                lower.contains("flash") -> 3
+                lower.contains("transcribe") -> 2
+                lower.contains("pro") || lower.contains("neon") || lower.contains("carbon") -> 1
                 else -> 0
             }
             val stabilityScore = when {
@@ -343,23 +435,49 @@ object TranscriptionService {
             .map { it.id }
     }
 
-    internal fun parseGeminiText(rawJson: String): String {
-        val root = JSONObject(rawJson)
-        val candidates = root.optJSONArray("candidates") ?: return ""
-        if (candidates.length() == 0) return ""
-        val parts = candidates.getJSONObject(0)
-            .optJSONObject("content")
-            ?.optJSONArray("parts") ?: return ""
+    /**
+     * Parses a Server-Sent Events (`alt=sse`) stream from `streamGenerateContent` (or falls back
+     * to plain JSON if the server returned a single JSON object), skipping any internal `"thought": true` parts.
+     */
+    internal fun parseGeminiSseStream(rawStream: String): String {
         val sb = StringBuilder()
-        for (i in 0 until parts.length()) {
-            val part = parts.optJSONObject(i) ?: continue
-            val t = part.optString("text", "")
+        var foundSseData = false
+        for (line in rawStream.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("data:")) {
+                foundSseData = true
+                val jsonChunk = trimmed.removePrefix("data:").trim()
+                if (jsonChunk.isEmpty() || jsonChunk == "[DONE]") continue
+                val chunkText = parseGeminiText(jsonChunk)
+                if (chunkText.isNotEmpty()) {
+                    sb.append(chunkText)
+                }
+            }
+        }
+        val result = if (foundSseData) sb.toString() else parseGeminiText(rawStream)
+        return result.trim()
+    }
+
+    internal fun parseGeminiText(rawJson: String): String {
+        val root = runCatching { Json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return ""
+        val candidates = runCatching { root["candidates"]?.jsonArray }.getOrNull() ?: return ""
+        if (candidates.isEmpty()) return ""
+        val parts = runCatching {
+            candidates[0].jsonObject["content"]?.jsonObject?.get("parts")?.jsonArray
+        }.getOrNull() ?: return ""
+
+        val sb = StringBuilder()
+        for (elem in parts) {
+            val part = runCatching { elem.jsonObject }.getOrNull() ?: continue
+            // Never leak internal Gemini reasoning tokens into the journal entry
+            val isThought = runCatching { part["thought"]?.jsonPrimitive?.booleanOrNull }.getOrNull() == true
+            if (isThought) continue
+            val t = runCatching { part["text"]?.jsonPrimitive?.contentOrNull }.getOrNull().orEmpty()
             if (t.isNotEmpty()) {
-                if (sb.isNotEmpty()) sb.append('\n')
                 sb.append(t)
             }
         }
-        return sb.toString().trim()
+        return sb.toString()
     }
 
     // -------------------------------------------------------------------------
@@ -374,7 +492,7 @@ object TranscriptionService {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
+            readTimeout = OPENAI_READ_TIMEOUT_MS
             setRequestProperty("Authorization", "Bearer $apiKey")
             setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
         }
@@ -432,7 +550,7 @@ object TranscriptionService {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
+            readTimeout = OPENAI_READ_TIMEOUT_MS
             setRequestProperty("Authorization", "Bearer $apiKey")
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
         }
@@ -457,14 +575,12 @@ object TranscriptionService {
     }
 
     internal fun parseOpenAiText(rawJson: String): String {
-        val root = JSONObject(rawJson)
-        val choices = root.optJSONArray("choices") ?: return ""
-        if (choices.length() == 0) return ""
-        return choices.getJSONObject(0)
-            .optJSONObject("message")
-            ?.optString("content", "")
-            ?.trim()
-            .orEmpty()
+        val root = runCatching { Json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return ""
+        val choices = runCatching { root["choices"]?.jsonArray }.getOrNull() ?: return ""
+        if (choices.isEmpty()) return ""
+        return runCatching {
+            choices[0].jsonObject["message"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+        }.getOrNull()?.trim().orEmpty()
     }
 
     // -------------------------------------------------------------------------
@@ -484,7 +600,7 @@ object TranscriptionService {
         val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return@runCatching file.readBytes()
         try {
             val out = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
             out.toByteArray()
         } finally {
             bmp.recycle()
@@ -510,9 +626,15 @@ object TranscriptionService {
         return stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
     }
 
+    private fun friendlyNetworkError(err: Throwable): String = when (err) {
+        is SocketTimeoutException -> "Request timed out. Check Wi-Fi or try again."
+        else -> err.message?.take(120) ?: "Transcription failed."
+    }
+
     private fun extractApiError(rawBody: String, statusCode: Int): String {
         val parsed = runCatching {
-            JSONObject(rawBody).optJSONObject("error")?.optString("message", "").orEmpty()
+            val root = Json.parseToJsonElement(rawBody).jsonObject
+            root["error"]?.jsonObject?.get("message")?.jsonPrimitive?.contentOrNull.orEmpty()
         }.getOrDefault("")
         return when {
             statusCode == 401 || statusCode == 403 -> "Invalid API key."
