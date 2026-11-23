@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalRepository
+import com.setholson.journal.data.ReminderAlarmController
 import com.setholson.journal.data.WeatherContextService
 import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.model.CitySearchResult
@@ -41,7 +42,6 @@ import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
-import com.thelightphone.sdk.ui.LightTextInputEditor
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
@@ -138,7 +138,7 @@ class SettingsViewModel(
 }
 
 class SettingsScreen(
-    sealedActivity: SealedLightActivity,
+    private val sealedActivity: SealedLightActivity,
 ) : LightScreen<Unit, SettingsViewModel>(sealedActivity) {
 
     private val repository = JournalRepository.getInstance(
@@ -156,7 +156,10 @@ class SettingsScreen(
     override val viewModelClass: Class<SettingsViewModel>
         get() = SettingsViewModel::class.java
 
-    override fun createViewModel() = SettingsViewModel(repository)
+    override fun createViewModel(): SettingsViewModel {
+        ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
+        return SettingsViewModel(repository)
+    }
 
     @Composable
     override fun Content() {
@@ -185,15 +188,17 @@ class SettingsScreen(
                     },
             ) {
                 if (isSearchingCity) {
-                    LightTextInputEditor(
-                        title = "Search Default City",
+                    JournalCenteredInputComposer(
+                        title = "Default City",
                         state = textFieldState,
                         keyboardOptionsFlow = keyboardOptionsFlow,
-                        submitIcon = LightIcons.SEARCH,
-                        singleLine = true,
-                        onSubmit = { seq -> viewModel.searchCity(seq.toString()) },
+                        vibrator = sealedActivity.vibrator,
+                        submitLabel = "Search",
+                        placeholder = "City name (e.g. Denver)",
+                        initialCaps = true,
+                        onSubmit = { text -> viewModel.searchCity(text) },
                         onBack = { viewModel.closeCitySearch() },
-                        modifier = Modifier.fillMaxSize(),
+                        editorKey = "settings-city",
                     )
                 } else {
                     Column(modifier = Modifier.fillMaxSize()) {

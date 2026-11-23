@@ -129,8 +129,9 @@ val journalReminderJobHandler: LightJobHandler = { ctx, _ ->
                 ),
             )
 
-            // Play ~30s gentle alarm chime + pulsing alarm vibration (stops immediately when Journal opens)
-            ReminderAlarmController.triggerReminderAlert(
+            // Suspend while playing ~30s gentle alarm chime + pulsing alarm vibration so
+            // WorkManager holds the partial wake lock for the full 30s while the phone is off.
+            ReminderAlarmController.triggerReminderAlertAndWait(
                 filesDir = ctx.filesDir,
                 playChime = settings.meditationChimeSound,
                 vibrate = settings.meditationVibrate,

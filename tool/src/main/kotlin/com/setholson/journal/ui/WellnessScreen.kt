@@ -221,7 +221,13 @@ class WellnessViewModel(
     }
 
     fun toggleJournalReminder() {
-        updateSettings { it.copy(journalReminderEnabled = !it.journalReminderEnabled) }
+        updateSettings { s ->
+            val enabling = !s.journalReminderEnabled
+            s.copy(
+                journalReminderEnabled = enabling,
+                lastJournalReminderDate = if (enabling) "" else s.lastJournalReminderDate,
+            )
+        }
     }
 
     fun stepJournalReminder(deltaMinutes: Int) {
@@ -236,7 +242,13 @@ class WellnessViewModel(
     }
 
     fun toggleMeditationReminder() {
-        updateSettings { it.copy(meditationReminderEnabled = !it.meditationReminderEnabled) }
+        updateSettings { s ->
+            val enabling = !s.meditationReminderEnabled
+            s.copy(
+                meditationReminderEnabled = enabling,
+                lastMeditationReminderDate = if (enabling) "" else s.lastMeditationReminderDate,
+            )
+        }
     }
 
     fun stepMeditationReminder(deltaMinutes: Int) {
@@ -724,7 +736,11 @@ class WellnessScreen(
                                 )
                                 Spacer(modifier = Modifier.height(10.dp))
                                 LightText(
-                                    text = "Chimes and buzzes for 30 seconds while screen is off, and stops immediately when you open Journal. Background checks cancel automatically when both reminders are OFF.",
+                                    text = if (!settings.meditationChimeSound && settings.meditationVibrate) {
+                                        "Note: LightOS background jobs can always ring with Bell Chime ON. Vibrate-only works while Journal stays in memory (runs within ~15 min of your set time in Doze)."
+                                    } else {
+                                        "Chimes and buzzes for 30s while screen is off (within ~15 min of set time) and silences as soon as you open Journal. Cancels automatically when both reminders are OFF."
+                                    },
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                     modifier = Modifier.padding(end = sidePad, bottom = 18.dp),

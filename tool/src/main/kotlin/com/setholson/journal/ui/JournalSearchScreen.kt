@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalRepository
+import com.setholson.journal.data.ReminderAlarmController
 import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.model.JournalEntry
 import com.thelightphone.sdk.LightScreen
@@ -33,7 +34,6 @@ import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
 import com.thelightphone.sdk.ui.LightTextField
-import com.thelightphone.sdk.ui.LightTextInputEditor
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
@@ -110,7 +110,7 @@ class JournalSearchViewModel(
 }
 
 class JournalSearchScreen(
-    sealedActivity: SealedLightActivity,
+    private val sealedActivity: SealedLightActivity,
 ) : LightScreen<Unit, JournalSearchViewModel>(sealedActivity) {
 
     private val repository = JournalRepository.getInstance(
@@ -128,7 +128,10 @@ class JournalSearchScreen(
     override val viewModelClass: Class<JournalSearchViewModel>
         get() = JournalSearchViewModel::class.java
 
-    override fun createViewModel() = JournalSearchViewModel(repository)
+    override fun createViewModel(): JournalSearchViewModel {
+        ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
+        return JournalSearchViewModel(repository)
+    }
 
     @Composable
     override fun Content() {
@@ -155,15 +158,16 @@ class JournalSearchScreen(
                     },
             ) {
                 if (isEditing) {
-                    LightTextInputEditor(
+                    JournalCenteredInputComposer(
                         title = "Search Journal",
                         state = textFieldState,
                         keyboardOptionsFlow = keyboardOptionsFlow,
-                        submitIcon = LightIcons.SEARCH,
-                        singleLine = true,
-                        onSubmit = { seq -> viewModel.submitQuery(seq.toString()) },
+                        vibrator = sealedActivity.vibrator,
+                        submitLabel = "Search",
+                        placeholder = "Words, tags, location, mood\u2026",
+                        onSubmit = { text -> viewModel.submitQuery(text) },
                         onBack = { viewModel.closeEditor() },
-                        modifier = Modifier.fillMaxSize(),
+                        editorKey = "journal-search",
                     )
                 } else {
                     Column(modifier = Modifier.fillMaxSize()) {

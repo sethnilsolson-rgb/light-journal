@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalImportParser
 import com.setholson.journal.data.JournalRepository
+import com.setholson.journal.data.ReminderAlarmController
 import com.setholson.journal.data.WeatherContextService
 import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.model.CIRCUMSTANCE_PRESETS
@@ -46,7 +47,6 @@ import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
 import com.thelightphone.sdk.ui.LightTextField
-import com.thelightphone.sdk.ui.LightTextInputEditor
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
@@ -314,7 +314,7 @@ class EntryEditorViewModel(
 }
 
 class EntryEditorScreen(
-    sealedActivity: SealedLightActivity,
+    private val sealedActivity: SealedLightActivity,
     private val entryId: Long? = null,
     private val initialPrompt: String? = null,
 ) : LightScreen<Unit, EntryEditorViewModel>(sealedActivity) {
@@ -334,12 +334,16 @@ class EntryEditorScreen(
     override val viewModelClass: Class<EntryEditorViewModel>
         get() = EntryEditorViewModel::class.java
 
-    override fun createViewModel() = EntryEditorViewModel(
-        repository = repository,
-        media = lightContext.media,
-        entryId = entryId,
-        initialPrompt = initialPrompt,
-    )
+    override fun createViewModel(): EntryEditorViewModel {
+        ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
+        ReminderAlarmController.stopAlarm()
+        return EntryEditorViewModel(
+            repository = repository,
+            media = lightContext.media,
+            entryId = entryId,
+            initialPrompt = initialPrompt,
+        )
+    }
 
     @Composable
     override fun Content() {
@@ -372,25 +376,39 @@ class EntryEditorScreen(
                         }
                     },
             ) {
-                if (activeField != null) {
-                    val (title, singleLine) = when (activeField) {
-                        EditorField.TITLE -> "Entry Title" to true
-                        EditorField.BODY -> "Journal Entry" to false
-                        EditorField.LOCATION -> "Location" to true
-                        EditorField.WEATHER -> "Weather" to true
-                        EditorField.DATE_ISO -> "Date (YYYY-MM-DD)" to true
-                        EditorField.TAGS -> "Tags (comma-separated)" to true
-                        null -> "" to true
+                val currentField = activeField
+                if (currentField == EditorField.BODY) {
+                    JournalNotesComposer(
+                        title = "Entry",
+                        state = textFieldState,
+                        keyboardOptionsFlow = keyboardOptionsFlow,
+                        vibrator = sealedActivity.vibrator,
+                        promptHint = draft.promptUsed,
+                        placeholder = "Start writing your journal entry\u2026",
+                        onSave = { text -> viewModel.submitField(text) },
+                        onBack = { viewModel.closeField() },
+                        editorKey = "journal-body-${draft.id}",
+                    )
+                } else if (currentField != null) {
+                    val (title, placeholder, caps) = when (currentField) {
+                        EditorField.TITLE -> Triple("Entry Title", "Optional headline\u2026", true)
+                        EditorField.LOCATION -> Triple("Location", "City or place\u2026", true)
+                        EditorField.WEATHER -> Triple("Weather", "e.g. 68\u00B0F, Clear", false)
+                        EditorField.DATE_ISO -> Triple("Date", "YYYY-MM-DD", false)
+                        EditorField.TAGS -> Triple("Tags", "gratitude, family, work", false)
+                        EditorField.BODY -> Triple("", "", false)
                     }
-                    LightTextInputEditor(
+                    JournalCenteredInputComposer(
                         title = title,
                         state = textFieldState,
                         keyboardOptionsFlow = keyboardOptionsFlow,
-                        submitIcon = LightIcons.ACCEPT,
-                        singleLine = singleLine,
-                        onSubmit = { seq -> viewModel.submitField(seq.toString()) },
+                        vibrator = sealedActivity.vibrator,
+                        submitLabel = "Save",
+                        placeholder = placeholder,
+                        initialCaps = caps && textFieldState.text.isEmpty(),
+                        onSubmit = { text -> viewModel.submitField(text) },
                         onBack = { viewModel.closeField() },
-                        modifier = Modifier.fillMaxSize(),
+                        editorKey = "journal-field-${currentField.name}",
                     )
                 } else {
                     Column(modifier = Modifier.fillMaxSize()) {
@@ -400,8 +418,8 @@ class EntryEditorScreen(
                                 onClick = { goBack() },
                             ),
                             center = LightTopBarCenter.Text(if (entryId == null) "New Entry" else "Edit Entry"),
-                            rightButton = LightBarButton.LightIcon(
-                                icon = LightIcons.ACCEPT,
+                            rightButton = LightBarButton.Text(
+                                text = "Save",
                                 onClick = { viewModel.saveEntry { goBack() } },
                             ),
                             modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),

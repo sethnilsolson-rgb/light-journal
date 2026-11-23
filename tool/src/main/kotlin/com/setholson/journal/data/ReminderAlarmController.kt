@@ -40,7 +40,7 @@ object ReminderAlarmController {
     @Volatile
     private var activePlayer: MediaPlayer? = null
 
-    private var autoStopJob: Job? = null
+    private var activeAlertJob: Job? = null
 
     private val thirtySecondBuzzWaveform: LightVibrationWaveform by lazy {
         // 10 gentle double-buzz cycles across ~30 seconds
@@ -64,8 +64,7 @@ object ReminderAlarmController {
     }
 
     /**
-     * Triggers a ~30-second chime + pulsing alarm vibration.
-     * Safe to call from both UI screens and background `@LightJob` workers.
+     * Triggers a ~30-second chime + pulsing alarm vibration (non-blocking, for UI test button).
      */
     fun triggerReminderAlert(
         filesDir: File,
@@ -73,11 +72,33 @@ object ReminderAlarmController {
         vibrate: Boolean = true,
     ) {
         stopAlarm()
+        activeAlertJob = scope.launch {
+            triggerReminderAlertAndWait(
+                filesDir = filesDir,
+                playChime = playChime,
+                vibrate = vibrate,
+            )
+        }
+    }
+
+    /**
+     * Triggers a ~30-second chime + pulsing alarm vibration AND suspends until the 30-second
+     * alert finishes or is silenced via [stopAlarm].
+     *
+     * Suspending here is critical when invoked from a background `@LightJob`: WorkManager keeps
+     * the device's partial wake lock held only while `doWork()` is actively running.
+     */
+    suspend fun triggerReminderAlertAndWait(
+        filesDir: File,
+        playChime: Boolean = true,
+        vibrate: Boolean = true,
+    ) {
+        releasePlayerAndVibrator()
         if (!playChime && !vibrate) return
 
         _isRinging.value = true
 
-        // 1. Start 30-second pulsing Alarm vibration (works while screen is off)
+        // 1. Start 30-second pulsing Alarm vibration (works while screen is off when vibrator is attached)
         if (vibrate) {
             runCatching {
                 latestVibrator?.vibrate(thirtySecondBuzzWaveform, LightVibrationUsage.Alarm)
@@ -85,12 +106,12 @@ object ReminderAlarmController {
         }
 
         // 2. Start 30-second Alarm-channel chime via zero-Context MediaPlayer
-        scope.launch {
-            if (playChime) {
-                val wavFile = withContext(Dispatchers.IO) {
-                    WellnessAudioSynth.ensureReminderAlarm30sWav(filesDir)
-                }
-                if (!_isRinging.value) return@launch
+        if (playChime) {
+            val wavFile = withContext(Dispatchers.IO) {
+                WellnessAudioSynth.ensureReminderAlarm30sWav(filesDir)
+            }
+            if (!_isRinging.value) return
+            withContext(Dispatchers.Main.immediate) {
                 runCatching {
                     val mp = MediaPlayer().apply {
                         setAudioAttributes(
@@ -101,7 +122,7 @@ object ReminderAlarmController {
                         )
                         setDataSource(wavFile.absolutePath)
                         setOnCompletionListener {
-                            stopAlarm()
+                            releasePlayerAndVibrator()
                         }
                         prepare()
                         start()
@@ -109,14 +130,14 @@ object ReminderAlarmController {
                     activePlayer = mp
                 }
             }
-
-            // Guarantee automatic stop after 30 seconds even if only vibrating
-            autoStopJob?.cancel()
-            autoStopJob = launch {
-                delay(ALERT_DURATION_MS + 500L)
-                stopAlarm()
-            }
         }
+
+        // Keep WorkManager's wake lock alive for the full 30-second alert (or until silenced)
+        val deadlineMs = System.currentTimeMillis() + ALERT_DURATION_MS + 500L
+        while (_isRinging.value && System.currentTimeMillis() < deadlineMs) {
+            delay(250L)
+        }
+        releasePlayerAndVibrator()
     }
 
     /**
@@ -124,8 +145,12 @@ object ReminderAlarmController {
      * Called automatically whenever the user opens Journal.
      */
     fun stopAlarm() {
-        autoStopJob?.cancel()
-        autoStopJob = null
+        activeAlertJob?.cancel()
+        activeAlertJob = null
+        releasePlayerAndVibrator()
+    }
+
+    private fun releasePlayerAndVibrator() {
         _isRinging.value = false
         runCatching { latestVibrator?.cancel() }
         val mp = activePlayer
