@@ -272,4 +272,57 @@ class JournalTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun voiceMemoImportAndBackupRoundTrip_workCleanly() {
+        val photosDir = Files.createTempDirectory("journal_voice_photos").toFile()
+        val audioDir = Files.createTempDirectory("journal_voice_audio").toFile()
+        try {
+            val zipOut = ByteArrayOutputStream()
+            ZipOutputStream(zipOut).use { zos ->
+                zos.putNextEntry(ZipEntry("2025-06-12_morning_walk.m4a"))
+                zos.write(byteArrayOf(0, 1, 2, 3, 4, 5))
+                zos.closeEntry()
+            }
+
+            val batch = JournalImportParser.parseZipExport(
+                zipBytes = zipOut.toByteArray(),
+                photosDir = photosDir,
+                audioDir = audioDir,
+            )
+            assertEquals(1, batch.entries.size)
+            assertEquals(1, batch.extractedAudioCount)
+            val entry = batch.entries.first()
+            assertEquals(2025, entry.year)
+            assertEquals(6, entry.month)
+            assertEquals(12, entry.dayOfMonth)
+            assertEquals("morning walk", entry.title)
+            assertEquals(1, entry.audioFiles.size)
+
+            val backupJson = JournalImportParser.exportBackupJson(listOf(entry))
+            val restored = JournalImportParser.parseDayOneJson(backupJson).entries.first()
+            assertEquals(entry.audioFiles, restored.audioFiles)
+        } finally {
+            photosDir.deleteRecursively()
+            audioDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun transcriptionHelpers_formatAndMaskCleanly() {
+        assertEquals("Not set", com.setholson.journal.data.TranscriptionService.maskApiKey(""))
+        assertEquals("AIza…9xQ1", com.setholson.journal.data.TranscriptionService.maskApiKey("AIzaSyABCDEF123456789xQ1"))
+        assertEquals("audio/mp4", com.setholson.journal.data.TranscriptionService.audioMimeType("memo.m4a"))
+        assertEquals("audio/mpeg", com.setholson.journal.data.TranscriptionService.audioMimeType("clip.mp3"))
+        assertEquals("audio/wav", com.setholson.journal.data.TranscriptionService.audioMimeType("clip.WAV"))
+
+        assertEquals(
+            "Hello world",
+            com.setholson.journal.data.TranscriptionService.mergeTranscriptIntoBody("", "  Hello world  "),
+        )
+        assertEquals(
+            "Existing note\n\nTranscribed text",
+            com.setholson.journal.data.TranscriptionService.mergeTranscriptIntoBody("Existing note\n", "Transcribed text"),
+        )
+    }
 }

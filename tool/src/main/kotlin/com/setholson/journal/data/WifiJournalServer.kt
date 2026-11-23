@@ -1,6 +1,7 @@
 package com.setholson.journal.data
 
 import com.setholson.journal.model.ImportReport
+import com.setholson.journal.model.TranscriptionProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,13 +25,14 @@ private data class MultipartPart(
 )
 
 /**
- * Local Wi-Fi HTTP server for seamlessly importing Day One exports (.zip / .json),
- * plain notes (.md / .txt), physical journal page photos, and downloading full backups.
- * Automatically stops whenever the user leaves the Import screen or locks the phone.
+ * Local Wi-Fi HTTP server for importing Day One exports (.zip / .json),
+ * notes (.md / .txt), previous voice memos (.m4a / .mp3 / .wav), physical journal photos,
+ * setting an optional transcription API key, and downloading backups.
  */
 class WifiJournalServer(
     private val repository: JournalRepository,
     private val onImportComplete: (ImportReport) -> Unit,
+    private val onConfigSaved: (String) -> Unit = {},
 ) {
     private var serverSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
@@ -62,7 +64,7 @@ class WifiJournalServer(
         }
 
         val ip = findLocalIpv4Address()
-            ?: throw IllegalStateException("No Wi-Fi IP found. Connect your Light Phone to Wi-Fi and try again.")
+            ?: throw IllegalStateException("Connect to Wi-Fi and try again.")
         "http://$ip:$boundPort"
     }
 
@@ -116,7 +118,16 @@ class WifiJournalServer(
 
             when {
                 method == "GET" && (path == "/" || path == "/index.html") -> {
-                    sendResponse(output, 200, "text/html; charset=utf-8", PAGE_HTML.toByteArray(Charsets.UTF_8))
+                    val settings = repository.getSettings()
+                    val statusLine = if (TranscriptionService.isConfigured(settings)) {
+                        "Configured (${TranscriptionProvider.fromId(settings.transcriptionProvider).label}: ${TranscriptionService.maskApiKey(settings.transcriptionApiKey)})"
+                    } else {
+                        "Not configured"
+                    }
+                    val html = PAGE_HTML
+                        .replace("__TRANSCRIPTION_STATUS__", statusLine)
+                        .replace("__SELECTED_PROVIDER__", TranscriptionProvider.fromId(settings.transcriptionProvider).id)
+                    sendResponse(output, 200, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
                 }
                 method == "GET" && path == "/export/json" -> {
                     val entries = repository.getAllEntries()
@@ -133,6 +144,12 @@ class WifiJournalServer(
                 }
                 method == "POST" && path == "/import/photos" -> {
                     handlePhysicalPhotoUpload(input, output, contentType, contentLength)
+                }
+                method == "POST" && path == "/import/voice" -> {
+                    handleVoiceMemoUpload(input, output, contentType, contentLength)
+                }
+                method == "POST" && path == "/config/transcription" -> {
+                    handleTranscriptionConfig(input, output, contentType, contentLength)
                 }
                 else -> {
                     sendResponse(output, 404, "text/plain; charset=utf-8", "Not found".toByteArray(Charsets.UTF_8))
@@ -163,6 +180,7 @@ class WifiJournalServer(
         val settings = repository.getSettings()
         var totalEntries = 0
         var totalPhotos = 0
+        var totalAudio = 0
         var totalSkipped = 0
         val labels = mutableSetOf<String>()
 
@@ -172,7 +190,12 @@ class WifiJournalServer(
             val batch = runCatching {
                 when {
                     lower.endsWith(".zip") -> {
-                        JournalImportParser.parseZipExport(filePart.bytes, repository.photosDir, settings.useCelsius)
+                        JournalImportParser.parseZipExport(
+                            zipBytes = filePart.bytes,
+                            photosDir = repository.photosDir,
+                            useCelsius = settings.useCelsius,
+                            audioDir = repository.audioDir,
+                        )
                     }
                     lower.endsWith(".json") -> {
                         JournalImportParser.parseDayOneJson(
@@ -184,6 +207,12 @@ class WifiJournalServer(
                         val note = JournalImportParser.parseNoteFile(fileName, filePart.bytes.toString(Charsets.UTF_8))
                         ParsedImportBatch(listOf(note), 0, "Notes")
                     }
+                    JournalImportParser.isAudioFileName(lower) -> {
+                        val ext = fileName.substringAfterLast('.', "m4a")
+                        val saved = repository.saveAudioBytes(filePart.bytes, ext)
+                        val entry = JournalImportParser.parseStandaloneAudioEntry(fileName, saved)
+                        ParsedImportBatch(listOf(entry), 0, "Voice Memos", extractedAudioCount = 1)
+                    }
                     else -> null
                 }
             }.getOrNull()
@@ -192,6 +221,7 @@ class WifiJournalServer(
                 val report = repository.importBatch(batch)
                 totalEntries += report.entriesImported
                 totalPhotos += report.photosImported
+                totalAudio += report.audioImported
                 totalSkipped += report.skippedDuplicates
                 labels += report.sourceLabel
             }
@@ -202,10 +232,11 @@ class WifiJournalServer(
             photosImported = totalPhotos,
             skippedDuplicates = totalSkipped,
             sourceLabel = labels.joinToString(" + ").ifBlank { "Import" },
+            audioImported = totalAudio,
         )
         onImportComplete(combined)
 
-        val msg = "Imported $totalEntries entries and $totalPhotos photos ($totalSkipped duplicates skipped)."
+        val msg = "Imported $totalEntries entries, $totalPhotos photos, $totalAudio voice memos ($totalSkipped duplicates skipped)."
         sendResponse(output, 200, "text/plain; charset=utf-8", msg.toByteArray(Charsets.UTF_8))
     }
 
@@ -235,7 +266,7 @@ class WifiJournalServer(
         }
 
         if (savedFiles.isEmpty()) {
-            sendResponse(output, 400, "text/plain; charset=utf-8", "Select at least one journal page image.".toByteArray())
+            sendResponse(output, 400, "text/plain; charset=utf-8", "Select at least one image.".toByteArray())
             return
         }
 
@@ -255,8 +286,116 @@ class WifiJournalServer(
         )
         onImportComplete(report)
 
-        val msg = "Created journal entry with ${savedFiles.size} physical journal page photo(s)!"
+        val msg = "Saved entry with ${savedFiles.size} journal page photo(s)."
         sendResponse(output, 200, "text/plain; charset=utf-8", msg.toByteArray(Charsets.UTF_8))
+    }
+
+    private suspend fun handleVoiceMemoUpload(
+        input: BufferedInputStream,
+        output: OutputStream,
+        contentType: String,
+        contentLength: Long,
+    ) {
+        val boundary = extractBoundary(contentType)
+        if (boundary == null || contentLength <= 0L || contentLength > MAX_UPLOAD_BYTES) {
+            sendResponse(output, 400, "text/plain; charset=utf-8", "Invalid or oversized upload.".toByteArray())
+            return
+        }
+        val bodyBytes = readExactBytes(input, contentLength.toInt())
+        val mpParts = parseMultipart(bodyBytes, boundary)
+
+        val title = mpParts.firstOrNull { it.fieldName == "title" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val dateIso = mpParts.firstOrNull { it.fieldName == "date" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val location = mpParts.firstOrNull { it.fieldName == "location" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val notes = mpParts.firstOrNull { it.fieldName == "notes" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val mode = mpParts.firstOrNull { it.fieldName == "mode" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+
+        val audioParts = mpParts.filter { !it.fileName.isNullOrBlank() && it.bytes.isNotEmpty() }
+        if (audioParts.isEmpty()) {
+            sendResponse(output, 400, "text/plain; charset=utf-8", "Select at least one audio file.".toByteArray())
+            return
+        }
+
+        var createdEntries = 0
+        var savedCount = 0
+
+        if (mode == "separate" || (audioParts.size > 1 && title.isBlank() && dateIso.isBlank() && notes.isBlank())) {
+            for (part in audioParts) {
+                val orig = part.fileName!!
+                val ext = orig.substringAfterLast('.', "m4a")
+                val saved = repository.saveAudioBytes(part.bytes, ext)
+                val entry = JournalImportParser.parseStandaloneAudioEntry(orig, saved).copy(
+                    locationName = location,
+                )
+                repository.saveEntry(entry)
+                createdEntries++
+                savedCount++
+            }
+        } else {
+            val savedFiles = mutableListOf<String>()
+            for (part in audioParts) {
+                val ext = part.fileName!!.substringAfterLast('.', "m4a")
+                savedFiles += repository.saveAudioBytes(part.bytes, ext)
+            }
+            val fallbackTitle = title.ifBlank {
+                audioParts.first().fileName!!.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim()
+            }
+            repository.createVoiceMemoEntry(
+                title = fallbackTitle,
+                notes = notes,
+                dateIso = dateIso.ifBlank { null },
+                location = location,
+                audioFileNames = savedFiles,
+            )
+            createdEntries = 1
+            savedCount = savedFiles.size
+        }
+
+        onImportComplete(
+            ImportReport(
+                entriesImported = createdEntries,
+                photosImported = 0,
+                skippedDuplicates = 0,
+                sourceLabel = "Voice Memos",
+                audioImported = savedCount,
+            ),
+        )
+
+        val msg = "Imported $savedCount voice memo(s) into $createdEntries journal entry/entries."
+        sendResponse(output, 200, "text/plain; charset=utf-8", msg.toByteArray(Charsets.UTF_8))
+    }
+
+    private suspend fun handleTranscriptionConfig(
+        input: BufferedInputStream,
+        output: OutputStream,
+        contentType: String,
+        contentLength: Long,
+    ) {
+        val boundary = extractBoundary(contentType)
+        if (boundary == null || contentLength <= 0L || contentLength > 64 * 1024) {
+            sendResponse(output, 400, "text/plain; charset=utf-8", "Invalid request.".toByteArray())
+            return
+        }
+        val bodyBytes = readExactBytes(input, contentLength.toInt())
+        val mpParts = parseMultipart(bodyBytes, boundary)
+        val providerRaw = mpParts.firstOrNull { it.fieldName == "provider" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val apiKey = mpParts.firstOrNull { it.fieldName == "apiKey" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val provider = TranscriptionProvider.fromId(providerRaw)
+
+        val current = repository.getSettings()
+        val updated = current.copy(
+            transcriptionProvider = provider.id,
+            transcriptionApiKey = apiKey,
+        )
+        repository.saveSettings(updated)
+
+        val summary = if (apiKey.isEmpty()) {
+            "Cleared transcription API key."
+        } else {
+            "Saved ${provider.label} key (${TranscriptionService.maskApiKey(apiKey)})."
+        }
+        onConfigSaved(summary)
+        sendResponse(output, 200, "text/plain; charset=utf-8", summary.toByteArray(Charsets.UTF_8))
     }
 
     private fun extractBoundary(contentType: String): String? {
@@ -274,7 +413,7 @@ class WifiJournalServer(
         while (pos >= 0) {
             val partStart = pos + delimiter.size
             if (partStart + 1 < body.size && body[partStart] == '-'.code.toByte() && body[partStart + 1] == '-'.code.toByte()) {
-                break // closing boundary
+                break
             }
             val nextBoundary = indexOfBytes(body, delimiter, partStart)
             if (nextBoundary < 0) break
@@ -387,55 +526,79 @@ class WifiJournalServer(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Light Journal — Import & Backup</title>
+  <title>Light Journal</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background:#000; color:#fff; max-width:680px; margin:0 auto; padding:24px; line-height:1.5; }
     h1 { font-weight:300; letter-spacing:0.5px; margin-bottom:4px; }
-    h2 { font-weight:500; font-size:1.1rem; margin-top:0; }
-    .sub { color:#aaa; font-size:0.9rem; margin-bottom:24px; }
-    .card { border:1px solid #333; border-radius:10px; padding:18px; margin-bottom:18px; background:#0b0b0b; }
-    input, textarea { width:100%; box-sizing:border-box; background:#141414; color:#fff; border:1px solid #444; border-radius:6px; padding:9px; margin:6px 0 12px; font-size:0.95rem; }
+    h2 { font-weight:500; font-size:1.05rem; margin-top:0; }
+    .sub { color:#aaa; font-size:0.88rem; margin-bottom:20px; }
+    .card { border:1px solid #333; border-radius:10px; padding:18px; margin-bottom:16px; background:#0b0b0b; }
+    input, textarea, select { width:100%; box-sizing:border-box; background:#141414; color:#fff; border:1px solid #444; border-radius:6px; padding:9px; margin:6px 0 12px; font-size:0.95rem; }
     button, a.btn { display:inline-block; background:#fff; color:#000; border:none; border-radius:6px; padding:10px 16px; font-weight:600; cursor:pointer; text-decoration:none; font-size:0.95rem; margin-right:8px; }
-    a.btn.sec { background:#111; color:#fff; border:1px solid #555; }
+    a.btn.sec, button.sec { background:#111; color:#fff; border:1px solid #555; }
     .status { margin-top:10px; color:#ccc; font-size:0.9rem; }
   </style>
 </head>
 <body>
   <h1>Light Journal</h1>
-  <div class="sub">Import Day One journals, notes, or photos of handwritten physical journals directly over Wi-Fi.</div>
+  <div class="sub">Transfer journals, voice memos, notebook photos, or set a transcription key over local Wi-Fi.</div>
 
   <div class="card">
     <h2>1. Import Day One (.zip / .json) or Notes (.md / .txt)</h2>
-    <p class="sub" style="margin-bottom:10px;">Supports Day One JSON/ZIP exports (with embedded photos, dates, location & weather) and Markdown/Text notes.</p>
-    <input type="file" id="journalFiles" multiple accept=".zip,.json,.md,.txt" />
-    <button onclick="uploadJournal()">Import Entries</button>
+    <p class="sub" style="margin-bottom:10px;">Imports entries, embedded photos, and Day One audio recordings.</p>
+    <input type="file" id="journalFiles" multiple accept=".zip,.json,.md,.txt,.m4a,.mp3,.wav,.aac,.ogg" />
+    <button onclick="uploadJournal()">Import Files</button>
     <div id="journalStatus" class="status"></div>
   </div>
 
   <div class="card">
-    <h2>2. Consolidate Physical Journal Photos</h2>
-    <p class="sub" style="margin-bottom:10px;">Upload photos or scans of handwritten pages into a dated journal entry.</p>
+    <h2>2. Import Previous Voice Memos</h2>
+    <p class="sub" style="margin-bottom:10px;">Upload .m4a, .mp3, .wav, .aac, or .ogg memos. Filenames with YYYY-MM-DD auto-date.</p>
+    <input type="text" id="vTitle" placeholder="Entry title (optional — blank imports each file separately)" />
+    <input type="date" id="vDate" />
+    <input type="text" id="vLocation" placeholder="Location (optional)" />
+    <textarea id="vNotes" rows="2" placeholder="Notes or transcript (optional)"></textarea>
+    <input type="file" id="voiceFiles" multiple accept="audio/*,.m4a,.mp3,.wav,.aac,.ogg,.3gp,.flac" />
+    <button onclick="uploadVoice()">Import Voice Memos</button>
+    <div id="voiceStatus" class="status"></div>
+  </div>
+
+  <div class="card">
+    <h2>3. Consolidate Physical Journal Photos</h2>
     <input type="text" id="pTitle" placeholder="Entry title (e.g. Summer 2024 Notebook)" />
     <input type="date" id="pDate" />
     <input type="text" id="pLocation" placeholder="Location (optional)" />
-    <textarea id="pNotes" rows="3" placeholder="Summary or transcription notes (optional)"></textarea>
+    <textarea id="pNotes" rows="2" placeholder="Notes or transcript (optional)"></textarea>
     <input type="file" id="photoFiles" multiple accept="image/*" />
-    <button onclick="uploadPhotos()">Save Physical Journal Entry</button>
+    <button onclick="uploadPhotos()">Save Photos Entry</button>
     <div id="photoStatus" class="status"></div>
   </div>
 
   <div class="card">
-    <h2>3. Export Backup</h2>
-    <a class="btn sec" href="/export/json">Download JSON Backup</a>
+    <h2>4. Voice & Handwriting Transcription Key</h2>
+    <p class="sub" style="margin-bottom:10px;">Status: <strong id="tCurrent">__TRANSCRIPTION_STATUS__</strong><br/>Stored only on your Light Phone. Gemini (aistudio.google.com) offers a free tier and transcribes both voice memos and handwritten notebook photos.</p>
+    <select id="tProvider">
+      <option value="GEMINI">Google Gemini (gemini-2.5-flash)</option>
+      <option value="OPENAI">OpenAI (Whisper + GPT-4o-mini)</option>
+    </select>
+    <input type="password" id="tKey" placeholder="Paste API key (leave blank + Save to clear)" />
+    <button onclick="saveTranscription()">Save Key to Phone</button>
+    <div id="tStatus" class="status"></div>
+  </div>
+
+  <div class="card">
+    <h2>5. Export Backup</h2>
+    <a class="btn sec" href="/export/json">Download JSON</a>
     <a class="btn sec" href="/export/markdown">Download Markdown</a>
   </div>
 
 <script>
+document.getElementById('tProvider').value = '__SELECTED_PROVIDER__';
 async function uploadJournal() {
   const files = document.getElementById('journalFiles').files;
   const st = document.getElementById('journalStatus');
   if (!files.length) { st.textContent = 'Select one or more files first.'; return; }
-  st.textContent = 'Uploading & importing...';
+  st.textContent = 'Uploading...';
   const fd = new FormData();
   for (const f of files) fd.append('file', f, f.name);
   try {
@@ -443,11 +606,27 @@ async function uploadJournal() {
     st.textContent = await res.text();
   } catch (e) { st.textContent = 'Error: ' + e; }
 }
+async function uploadVoice() {
+  const files = document.getElementById('voiceFiles').files;
+  const st = document.getElementById('voiceStatus');
+  if (!files.length) { st.textContent = 'Select at least one audio file.'; return; }
+  st.textContent = 'Uploading voice memos...';
+  const fd = new FormData();
+  fd.append('title', document.getElementById('vTitle').value);
+  fd.append('date', document.getElementById('vDate').value);
+  fd.append('location', document.getElementById('vLocation').value);
+  fd.append('notes', document.getElementById('vNotes').value);
+  for (const f of files) fd.append('audio', f, f.name);
+  try {
+    const res = await fetch('/import/voice', { method: 'POST', body: fd });
+    st.textContent = await res.text();
+  } catch (e) { st.textContent = 'Error: ' + e; }
+}
 async function uploadPhotos() {
   const files = document.getElementById('photoFiles').files;
   const st = document.getElementById('photoStatus');
   if (!files.length) { st.textContent = 'Select at least one image.'; return; }
-  st.textContent = 'Uploading journal photos...';
+  st.textContent = 'Uploading photos...';
   const fd = new FormData();
   fd.append('title', document.getElementById('pTitle').value);
   fd.append('date', document.getElementById('pDate').value);
@@ -457,6 +636,20 @@ async function uploadPhotos() {
   try {
     const res = await fetch('/import/photos', { method: 'POST', body: fd });
     st.textContent = await res.text();
+  } catch (e) { st.textContent = 'Error: ' + e; }
+}
+async function saveTranscription() {
+  const st = document.getElementById('tStatus');
+  st.textContent = 'Saving...';
+  const fd = new FormData();
+  fd.append('provider', document.getElementById('tProvider').value);
+  fd.append('apiKey', document.getElementById('tKey').value);
+  try {
+    const res = await fetch('/config/transcription', { method: 'POST', body: fd });
+    const txt = await res.text();
+    st.textContent = txt;
+    document.getElementById('tCurrent').textContent = txt;
+    document.getElementById('tKey').value = '';
   } catch (e) { st.textContent = 'Error: ' + e; }
 }
 </script>

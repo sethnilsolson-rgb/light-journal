@@ -1,6 +1,5 @@
 package com.setholson.journal.data
 
-import android.annotation.SuppressLint
 import com.setholson.journal.model.JournalSettings
 import com.thelightphone.sdk.LightVibrationUsage
 import com.thelightphone.sdk.LightVibrationWaveform
@@ -34,15 +33,8 @@ import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * Process-scoped Meditation Timer backed by Light SDK Detached Audio (`LightAudioService`).
- *
- * Why detached audio?
- * - LightAudioService runs as an Android foreground MediaSessionService, so Android will NOT
- *   freeze or kill the meditation timer when the user locks the Light Phone III screen.
- * - At the exact second the timer finishes, playback seamlessly transitions to the synthesized
- *   singing-bowl chime (on `LightAudioUsage.Alarm`), triggers an Alarm-usage vibration
- *   (which explicitly vibrates while the screen is off), posts a LightOS notification
- *   (asterisk on standby screen + system notification alert), logs the session, and then stops
- *   the foreground service cleanly for zero idle battery drain.
+ * Continues running seamlessly when the phone screen is locked, then chimes and/or vibrates
+ * on completion via LightVibrator (Alarm usage) and logs the mindfulness session.
  */
 object MeditationTimerController {
 
@@ -76,15 +68,25 @@ object MeditationTimerController {
     private var latestLightContext: SealedLightContext? = null
     private var latestRepository: JournalRepository? = null
 
+    private val startCueWaveform = LightVibrationWaveform(
+        durations = listOf(90.milliseconds, 70.milliseconds, 110.milliseconds),
+        amplitudes = vibrationAmplitudesOf(180, 0, 210),
+    )
+
+    private val pauseCueWaveform = LightVibrationWaveform(
+        durations = listOf(75.milliseconds),
+        amplitudes = vibrationAmplitudesOf(165),
+    )
+
     private val alarmFinishWaveform = LightVibrationWaveform(
         durations = listOf(
-            380.milliseconds,
+            400.milliseconds,
             240.milliseconds,
-            380.milliseconds,
+            400.milliseconds,
             240.milliseconds,
-            620.milliseconds,
+            650.milliseconds,
         ),
-        amplitudes = vibrationAmplitudesOf(215, 0, 225, 0, 240),
+        amplitudes = vibrationAmplitudesOf(225, 0, 235, 0, 250),
     )
 
     fun attachContext(
@@ -96,6 +98,22 @@ object MeditationTimerController {
         ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
         latestLightContext = lightContext
         latestRepository = repository
+    }
+
+    fun updateSettings(settings: JournalSettings) {
+        activeSettings = settings
+    }
+
+    fun pulseTestBuzz(vibrator: LightVibrator) {
+        runCatching {
+            vibrator.vibrate(
+                LightVibrationWaveform(
+                    durations = listOf(100.milliseconds),
+                    amplitudes = vibrationAmplitudesOf(190),
+                ),
+                LightVibrationUsage.Alarm,
+            )
+        }
     }
 
     fun selectMinutes(minutes: Int) {
@@ -112,8 +130,15 @@ object MeditationTimerController {
         activeSettings = settings
 
         if (_isRunning.value) {
+            if (activeSettings.meditationVibrate) {
+                runCatching { sealedActivity.vibrator.vibrate(pauseCueWaveform, LightVibrationUsage.Alarm) }
+            }
             pause()
             return
+        }
+
+        if (activeSettings.meditationVibrate) {
+            runCatching { sealedActivity.vibrator.vibrate(startCueWaveform, LightVibrationUsage.Alarm) }
         }
 
         val totalSec = if (_remainingSeconds.value <= 0) {
@@ -155,7 +180,6 @@ object MeditationTimerController {
 
             val ready = detachedPlayer.awaitReady()
             if (!ready || !isActive || !_isRunning.value) {
-                // Fallback wall-clock timer if detached audio couldn't connect
                 runWallClockFallback(totalSec)
                 return@launch
             }
@@ -163,43 +187,52 @@ object MeditationTimerController {
             detachedPlayer.setMediaQueue(items, startIndex = 0)
             detachedPlayer.play()
 
-            // Give ExoPlayer a moment to transition to playing state before monitoring
+            // Immediately react to ExoPlayer item transitions even during screen-off playback
+            val transitionWatcher = launch {
+                detachedPlayer.currentMediaItemIndex.collect { idx ->
+                    if (endItemIndex >= 0 && idx >= endItemIndex) {
+                        handleCompletion(playChimeSound = activeSettings.meditationChimeSound)
+                    }
+                }
+            }
+
             var startedPlaying = false
             var graceTicks = 0
-            while (isActive) {
-                val idx = detachedPlayer.currentMediaItemIndex.value
-                val playing = detachedPlayer.isPlaying.value
-                if (playing) startedPlaying = true
+            try {
+                while (isActive && !completionHandled.get()) {
+                    val idx = detachedPlayer.currentMediaItemIndex.value
+                    val playing = detachedPlayer.isPlaying.value
+                    if (playing) startedPlaying = true
 
-                // Reached the final completion item (chime or silent end marker)!
-                if (endItemIndex >= 0 && idx >= endItemIndex) {
-                    handleCompletion(playChimeSound = settings.meditationChimeSound)
-                    break
-                }
-
-                // Update remaining seconds from queue index + item position
-                if (idx in queueSegmentDurationsSec.indices) {
-                    val elapsedInCurrentSec = (detachedPlayer.positionMs.value / 1000L).toInt()
-                    val remInCurrent = (queueSegmentDurationsSec[idx] - elapsedInCurrentSec).coerceAtLeast(0)
-                    var remAfter = 0
-                    for (i in (idx + 1) until queueSegmentDurationsSec.size) {
-                        remAfter += queueSegmentDurationsSec[i]
-                    }
-                    _remainingSeconds.value = (remInCurrent + remAfter).coerceAtLeast(0)
-                }
-
-                // Detect external pause (e.g., from LightOS lock-screen control or audio focus loss)
-                if (startedPlaying && !playing) {
-                    graceTicks++
-                    if (graceTicks >= 3) {
-                        _isRunning.value = false
+                    if (endItemIndex >= 0 && idx >= endItemIndex) {
+                        handleCompletion(playChimeSound = activeSettings.meditationChimeSound)
                         break
                     }
-                } else {
-                    graceTicks = 0
-                }
 
-                delay(500L)
+                    if (idx in queueSegmentDurationsSec.indices) {
+                        val elapsedInCurrentSec = (detachedPlayer.positionMs.value / 1000L).toInt()
+                        val remInCurrent = (queueSegmentDurationsSec[idx] - elapsedInCurrentSec).coerceAtLeast(0)
+                        var remAfter = 0
+                        for (i in (idx + 1) until queueSegmentDurationsSec.size) {
+                            remAfter += queueSegmentDurationsSec[i]
+                        }
+                        _remainingSeconds.value = (remInCurrent + remAfter).coerceAtLeast(0)
+                    }
+
+                    if (startedPlaying && !playing) {
+                        graceTicks++
+                        if (graceTicks >= 3) {
+                            _isRunning.value = false
+                            break
+                        }
+                    } else {
+                        graceTicks = 0
+                    }
+
+                    delay(500L)
+                }
+            } finally {
+                transitionWatcher.cancel()
             }
         }
     }
@@ -277,14 +310,12 @@ object MeditationTimerController {
         val plannedMins = (activePlannedSeconds / 60).coerceAtLeast(1)
         val title = "Meditation Complete"
 
-        // 1. Alarm-usage vibration (vibrates even while screen is OFF!)
         if (activeSettings.meditationVibrate) {
             runCatching {
                 latestVibrator?.vibrate(alarmFinishWaveform, LightVibrationUsage.Alarm)
             }
         }
 
-        // 2. Log completed session & save gentle banner for next app open
         val repo = latestRepository
         if (repo != null) {
             scope.launch {
@@ -294,7 +325,7 @@ object MeditationTimerController {
                     repo.saveSettings(
                         cur.copy(
                             lastReminderBannerTitle = title,
-                            lastReminderBannerBody = "Take a moment to reflect on your $plannedMins-min session.",
+                            lastReminderBannerBody = "$plannedMins-minute session complete.",
                             lastReminderBannerKind = "meditation_done",
                         ),
                     )
@@ -302,8 +333,6 @@ object MeditationTimerController {
             }
         }
 
-        // 3. After the 6s chime finishes (or immediately if silent), stop detached playback
-        //    so LightAudioService exits cleanly and uses zero idle battery.
         stopAfterChimeJob?.cancel()
         stopAfterChimeJob = scope.launch {
             delay(if (playChimeSound) 6_500L else 600L)

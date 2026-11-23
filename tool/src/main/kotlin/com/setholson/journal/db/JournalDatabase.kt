@@ -1,5 +1,6 @@
 package com.setholson.journal.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -9,6 +10,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Entity(
     tableName = "journal_entries",
@@ -36,6 +39,8 @@ data class JournalEntryEntity(
     val weatherSummary: String = "",
     val circumstances: String = "",
     val photoPathsJson: String = "[]",
+    @ColumnInfo(defaultValue = "'[]'")
+    val audioPathsJson: String = "[]",
     val starred: Boolean = false,
     val sourceApp: String = "Light Journal",
 )
@@ -89,6 +94,9 @@ interface JournalDao {
     @Query("SELECT * FROM journal_entries WHERE photoPathsJson != '[]' AND photoPathsJson != '' ORDER BY createdAtEpochMs DESC")
     suspend fun getEntriesWithPhotos(): List<JournalEntryEntity>
 
+    @Query("SELECT * FROM journal_entries WHERE audioPathsJson != '[]' AND audioPathsJson != '' ORDER BY createdAtEpochMs DESC")
+    suspend fun getEntriesWithAudio(): List<JournalEntryEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertEntry(entry: JournalEntryEntity): Long
 
@@ -117,9 +125,17 @@ interface JournalDao {
         WellnessSessionEntity::class,
         JournalSettingEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class JournalDatabase : RoomDatabase() {
     abstract fun journalDao(): JournalDao
+
+    companion object {
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE journal_entries ADD COLUMN audioPathsJson TEXT NOT NULL DEFAULT '[]'")
+            }
+        }
+    }
 }

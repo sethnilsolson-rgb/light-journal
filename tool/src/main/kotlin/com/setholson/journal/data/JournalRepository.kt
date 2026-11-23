@@ -9,6 +9,8 @@ import com.setholson.journal.model.JournalEntry
 import com.setholson.journal.model.JournalMood
 import com.setholson.journal.model.JournalSettings
 import com.setholson.journal.model.JournalStats
+import com.thelightphone.sdk.SealedLightContext
+import com.thelightphone.sdk.buildDatabase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -28,6 +30,9 @@ class JournalRepository(
 
     val photosDir: File
         get() = File(filesDir, "journal_photos").apply { if (!exists()) mkdirs() }
+
+    val audioDir: File
+        get() = File(filesDir, "journal_audio").apply { if (!exists()) mkdirs() }
 
     // -------------------------------------------------------------------------
     // Settings
@@ -76,12 +81,14 @@ class JournalRepository(
         query: String,
         onlyStarred: Boolean = false,
         onlyPhotos: Boolean = false,
+        onlyAudio: Boolean = false,
         onlyOnThisDay: Boolean = false,
     ): List<JournalEntry> = withContext(Dispatchers.IO) {
         val base = when {
             onlyOnThisDay -> getOnThisDayEntries()
             onlyStarred -> database.journalDao().getStarredEntries().map { it.toModel() }
             onlyPhotos -> database.journalDao().getEntriesWithPhotos().map { it.toModel() }
+            onlyAudio -> database.journalDao().getEntriesWithAudio().map { it.toModel() }
             else -> database.journalDao().getAllEntriesDesc().map { it.toModel() }
         }
         val q = query.trim().lowercase(Locale.US)
@@ -125,9 +132,11 @@ class JournalRepository(
     suspend fun deleteEntry(entryId: Long) = withContext(Dispatchers.IO) {
         val existing = database.journalDao().getEntryById(entryId)?.toModel()
         database.journalDao().deleteEntry(entryId)
-        // Remove orphaned private photo files belonging to this entry
         existing?.photoFiles?.forEach { rel ->
             runCatching { File(photosDir, rel).delete() }
+        }
+        existing?.audioFiles?.forEach { rel ->
+            runCatching { File(audioDir, rel).delete() }
         }
     }
 
@@ -156,7 +165,27 @@ class JournalRepository(
     fun getPhotoFile(relativeName: String): File = File(photosDir, relativeName)
 
     // -------------------------------------------------------------------------
-    // Imports (Day One JSON/ZIP, Notes MD/TXT, Physical Journal Photos)
+    // Voice Memos (Recordings & Audio Imports)
+    // -------------------------------------------------------------------------
+
+    fun newRecordingFile(): File {
+        val fileName = "memo_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.m4a"
+        return File(audioDir, fileName)
+    }
+
+    suspend fun saveAudioBytes(bytes: ByteArray, extension: String = "m4a"): String =
+        withContext(Dispatchers.IO) {
+            val safeExt = extension.lowercase(Locale.US).filter { it.isLetterOrDigit() }.ifBlank { "m4a" }
+            val fileName = "memo_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.$safeExt"
+            val dest = File(audioDir, fileName)
+            FileOutputStream(dest).use { it.write(bytes) }
+            fileName
+        }
+
+    fun getAudioFile(relativeName: String): File = File(audioDir, relativeName)
+
+    // -------------------------------------------------------------------------
+    // Imports (Day One JSON/ZIP, Notes MD/TXT, Voice Memos, Physical Journal Photos)
     // -------------------------------------------------------------------------
 
     suspend fun importBatch(batch: ParsedImportBatch): ImportReport = withContext(Dispatchers.IO) {
@@ -176,6 +205,7 @@ class JournalRepository(
             photosImported = batch.extractedPhotoCount,
             skippedDuplicates = skipped,
             sourceLabel = batch.sourceLabel,
+            audioImported = batch.extractedAudioCount,
         )
     }
 
@@ -200,6 +230,32 @@ class JournalRepository(
             photoFiles = photoFileNames,
             tags = listOf("physical-journal"),
             sourceApp = "Physical Journal",
+        )
+        database.journalDao().upsertEntry(entry.toEntity())
+    }
+
+    suspend fun createVoiceMemoEntry(
+        title: String,
+        notes: String,
+        dateIso: String?,
+        location: String,
+        audioFileNames: List<String>,
+        sourceApp: String = "Voice Memo Import",
+    ): Long = withContext(Dispatchers.IO) {
+        val epoch = dateIso?.let { JournalImportParser.parseDateIsoToEpoch(it) } ?: System.currentTimeMillis()
+        val cal = Calendar.getInstance().apply { timeInMillis = epoch }
+        val entry = JournalEntry(
+            createdAtEpochMs = epoch,
+            updatedAtEpochMs = System.currentTimeMillis(),
+            year = cal.get(Calendar.YEAR),
+            month = cal.get(Calendar.MONTH) + 1,
+            dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
+            title = title.ifBlank { "Voice Memo" },
+            body = notes,
+            locationName = location,
+            audioFiles = audioFileNames,
+            tags = listOf("voice-memo"),
+            sourceApp = sourceApp,
         )
         database.journalDao().upsertEntry(entry.toEntity())
     }
@@ -239,6 +295,7 @@ class JournalRepository(
         val (currentStreak, longestStreak) = computeStreaks(uniqueDays)
         val totalMinutes = sessions.sumOf { it.durationSeconds } / 60
         val withPhotos = entries.count { it.photoPathsJson.length > 2 }
+        val withAudio = entries.count { it.audioPathsJson.length > 2 }
 
         JournalStats(
             totalEntries = entries.size,
@@ -246,6 +303,7 @@ class JournalRepository(
             longestStreakDays = longestStreak,
             totalMeditationMinutes = totalMinutes,
             entriesWithPhotos = withPhotos,
+            entriesWithAudio = withAudio,
         )
     }
 
@@ -256,6 +314,9 @@ class JournalRepository(
     private fun JournalEntryEntity.toModel(): JournalEntry {
         val photos = runCatching {
             json.decodeFromString<List<String>>(photoPathsJson)
+        }.getOrDefault(emptyList())
+        val audios = runCatching {
+            json.decodeFromString<List<String>>(audioPathsJson)
         }.getOrDefault(emptyList())
         return JournalEntry(
             id = id,
@@ -274,6 +335,7 @@ class JournalRepository(
             weatherSummary = weatherSummary,
             circumstances = circumstances,
             photoFiles = photos,
+            audioFiles = audios,
             starred = starred,
             sourceApp = sourceApp,
         )
@@ -296,6 +358,7 @@ class JournalRepository(
         weatherSummary = weatherSummary,
         circumstances = circumstances,
         photoPathsJson = json.encodeToString(photoFiles),
+        audioPathsJson = json.encodeToString(audioFiles),
         starred = starred,
         sourceApp = sourceApp,
     )
@@ -306,6 +369,18 @@ class JournalRepository(
 
         @Volatile
         private var instance: JournalRepository? = null
+
+        fun open(lightContext: SealedLightContext): JournalRepository = getInstance(
+            dbProvider = {
+                lightContext.buildDatabase(
+                    JournalDatabase::class.java,
+                    DATABASE_NAME,
+                ) {
+                    addMigrations(JournalDatabase.MIGRATION_1_2)
+                }
+            },
+            filesDir = lightContext.filesDir,
+        )
 
         fun getInstance(dbProvider: () -> JournalDatabase, filesDir: File): JournalRepository {
             return instance ?: synchronized(this) {

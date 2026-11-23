@@ -1,13 +1,11 @@
 package com.setholson.journal.data
 
-import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.model.JournalSettings
 import com.thelightphone.sdk.LightJob
 import com.thelightphone.sdk.LightJobHandler
 import com.thelightphone.sdk.LightJobResult
 import com.thelightphone.sdk.LightWork
 import com.thelightphone.sdk.SealedLightContext
-import com.thelightphone.sdk.buildDatabase
 import java.util.Calendar
 import java.util.Locale
 import kotlin.time.Duration.Companion.minutes
@@ -83,14 +81,7 @@ private fun formatReminderClock(hour24: Int, minute: Int): String {
 @LightJob(JOURNAL_REMINDER_JOB_KEY)
 val journalReminderJobHandler: LightJobHandler = { ctx, _ ->
     runCatching {
-        val repo = JournalRepository.getInstance(
-            dbProvider = {
-                ctx.buildDatabase(JournalDatabase::class.java, JournalRepository.DATABASE_NAME) {
-                    fallbackToDestructiveMigration(true)
-                }
-            },
-            filesDir = ctx.filesDir,
-        )
+        val repo = JournalRepository.open(ctx)
         val settings = repo.getSettings()
         val now = Calendar.getInstance()
         val todayIso = JournalRepository.dateIsoOf(now)

@@ -25,14 +25,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.WifiJournalServer
-import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.model.ImportReport
 import com.thelightphone.sdk.LightMedia
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
-import com.thelightphone.sdk.buildDatabase
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
@@ -79,7 +77,17 @@ class ImportExportViewModel(
         repository = repository,
         onImportComplete = { report ->
             _reports.value = listOf(report) + _reports.value
-            _status.value = "Imported ${report.entriesImported} entries, ${report.photosImported} photos (${report.sourceLabel})."
+            val extras = buildList {
+                if (report.photosImported > 0) add("${report.photosImported} photos")
+                if (report.audioImported > 0) add("${report.audioImported} voice")
+            }.joinToString(", ")
+            _status.value = buildString {
+                append("Imported ${report.entriesImported} entries")
+                if (extras.isNotEmpty()) append(" ($extras)")
+            }
+        },
+        onConfigSaved = { msg ->
+            _status.value = msg
         },
     )
 
@@ -87,10 +95,10 @@ class ImportExportViewModel(
         val result = wifiServer.start()
         result.onSuccess { url ->
             _serverUrl.value = url
-            _status.value = "Wi-Fi Server running. Open this URL on your computer or other phone."
+            _status.value = null
         }.onFailure { err ->
             _serverUrl.value = null
-            _status.value = err.message ?: "Could not start Wi-Fi server."
+            _status.value = err.message ?: "Connect to Wi-Fi."
         }
     }
 
@@ -125,7 +133,7 @@ class ImportExportViewModel(
         if (chosen.isEmpty()) return
         viewModelScope.launch {
             _showAlbumImport.value = false
-            _status.value = "Importing ${chosen.size} physical journal page(s)..."
+            _status.value = "Importing ${chosen.size} photo(s)…"
             val saved = mutableListOf<String>()
             for (img in chosen) {
                 val rel = media.readItem(img) { stream ->
@@ -136,21 +144,20 @@ class ImportExportViewModel(
             }
             if (saved.isNotEmpty()) {
                 val newId = repository.createPhysicalJournalEntry(
-                    title = "Physical Journal (${saved.size} ${if (saved.size == 1) "page" else "pages"})",
+                    title = "Journal Pages (${saved.size})",
                     notes = "",
                     dateIso = null,
                     location = repository.getSettings().defaultCity,
                     photoFileNames = saved,
                 )
-                _status.value = "Saved ${saved.size} page(s) as a journal entry!"
+                _status.value = "Saved ${saved.size} page(s)."
                 onCreated(newId)
             } else {
-                _status.value = "Could not import selected photos."
+                _status.value = "Import failed."
             }
         }
     }
 
-    // Battery saver: always shut down Wi-Fi server when leaving screen or sleeping
     override fun onScreenHide(screen: SimpleLightScreen<Unit>) {
         stopServer()
         super.onScreenHide(screen)
@@ -171,17 +178,7 @@ class ImportExportScreen(
     sealedActivity: SealedLightActivity,
 ) : LightScreen<Unit, ImportExportViewModel>(sealedActivity) {
 
-    private val repository = JournalRepository.getInstance(
-        dbProvider = {
-            lightContext.buildDatabase(
-                JournalDatabase::class.java,
-                JournalRepository.DATABASE_NAME,
-            ) {
-                fallbackToDestructiveMigration(true)
-            }
-        },
-        filesDir = lightContext.filesDir,
-    )
+    private val repository = JournalRepository.open(lightContext)
 
     override val viewModelClass: Class<ImportExportViewModel>
         get() = ImportExportViewModel::class.java
@@ -217,7 +214,7 @@ class ImportExportScreen(
                             icon = LightIcons.BACK,
                             onClick = { goBack() },
                         ),
-                        center = LightTopBarCenter.Text("Import & Backup"),
+                        center = LightTopBarCenter.Text("Import"),
                         modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                     )
 
@@ -237,9 +234,8 @@ class ImportExportScreen(
                             )
                         }
 
-                        // 1. Wi-Fi Import & Backup Server (Day One, Notes, Physical Photos)
                         LightText(
-                            text = "1. DAY ONE, NOTES & SCANS (WI-FI)",
+                            text = "WI-FI TRANSFER",
                             variant = LightTextVariant.Detail,
                             lighten = true,
                             modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
@@ -253,7 +249,7 @@ class ImportExportScreen(
                                 .padding(12.dp),
                         ) {
                             if (serverUrl != null) {
-                                LightText(text = "Open in browser on same Wi-Fi:", variant = LightTextVariant.Detail, lighten = true)
+                                LightText(text = "Open on same Wi-Fi:", variant = LightTextVariant.Detail, lighten = true)
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = serverUrl!!,
@@ -270,11 +266,11 @@ class ImportExportScreen(
                                         .padding(vertical = 9.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    LightText(text = "Stop Wi-Fi Server", variant = LightTextVariant.Detail)
+                                    LightText(text = "Stop Server", variant = LightTextVariant.Detail)
                                 }
                             } else {
                                 LightText(
-                                    text = "Transfer Day One (.zip / .json with photos), Markdown/Text notes, or physical journal scans from your computer—or download a full backup.",
+                                    text = "Day One, notes, voice memos, photos, backups & transcription key.",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                 )
@@ -288,7 +284,7 @@ class ImportExportScreen(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = "Start Wi-Fi Import Server",
+                                        text = "Start Server",
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = bg,
@@ -297,10 +293,9 @@ class ImportExportScreen(
                             }
                         }
 
-                        // 2. Direct Phone Camera / Album Consolidation
-                        Spacer(modifier = Modifier.height(18.dp))
+                        Spacer(modifier = Modifier.height(16.dp))
                         LightText(
-                            text = "2. PHYSICAL JOURNAL FROM PHONE ALBUM",
+                            text = "PHONE ALBUM",
                             variant = LightTextVariant.Detail,
                             lighten = true,
                             modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
@@ -314,7 +309,7 @@ class ImportExportScreen(
                                 .padding(12.dp),
                         ) {
                             LightText(
-                                text = "Snap photos of handwritten notebook pages with your Light Phone camera, then combine them into a dated journal entry here.",
+                                text = "Combine notebook photos into an entry.",
                                 variant = LightTextVariant.Detail,
                                 lighten = true,
                             )
@@ -327,21 +322,26 @@ class ImportExportScreen(
                                     .padding(vertical = 10.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                LightText(text = "Select Pages from Album", variant = LightTextVariant.Paragraph)
+                                LightText(text = "Select Photos", variant = LightTextVariant.Paragraph)
                             }
                         }
 
                         if (reports.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(18.dp))
+                            Spacer(modifier = Modifier.height(16.dp))
                             LightText(
-                                text = "SESSION IMPORTS",
+                                text = "IMPORTED",
                                 variant = LightTextVariant.Detail,
                                 lighten = true,
                                 modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
                             )
                             reports.forEach { r ->
+                                val parts = buildList {
+                                    add("${r.entriesImported} entries")
+                                    if (r.photosImported > 0) add("${r.photosImported} photos")
+                                    if (r.audioImported > 0) add("${r.audioImported} voice")
+                                }.joinToString(", ")
                                 LightText(
-                                    text = "• ${r.sourceLabel}: ${r.entriesImported} entries, ${r.photosImported} photos (${r.skippedDuplicates} dupes skipped)",
+                                    text = "• ${r.sourceLabel}: $parts",
                                     variant = LightTextVariant.Detail,
                                     modifier = Modifier.padding(end = sidePad, bottom = 5.dp),
                                 )
@@ -352,7 +352,6 @@ class ImportExportScreen(
                     }
                 }
 
-                // Multi-Select Phone Album Overlay
                 if (showAlbum) {
                     Box(
                         modifier = Modifier
@@ -366,7 +365,7 @@ class ImportExportScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                LightText(text = "Pick Journal Pages (${selectedIds.size})", variant = LightTextVariant.Subheading)
+                                LightText(text = "Select Photos (${selectedIds.size})", variant = LightTextVariant.Subheading)
                                 Box(
                                     modifier = Modifier
                                         .border(1.dp, content.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
@@ -379,7 +378,7 @@ class ImportExportScreen(
                             Spacer(modifier = Modifier.height(8.dp))
                             if (albumImages.isEmpty()) {
                                 LightText(
-                                    text = "No images found in phone album.",
+                                    text = "No photos in album.",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                 )
@@ -420,7 +419,7 @@ class ImportExportScreen(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = "Create Entry (${selectedIds.size} selected)",
+                                        text = "Create Entry (${selectedIds.size})",
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = if (selectedIds.isNotEmpty()) bg else content,

@@ -35,14 +35,17 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalRepository
-import com.setholson.journal.db.JournalDatabase
+import com.setholson.journal.data.TranscriptionResult
+import com.setholson.journal.data.TranscriptionService
 import com.setholson.journal.model.JournalEntry
 import com.setholson.journal.model.JournalMood
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
-import com.thelightphone.sdk.buildDatabase
+import com.thelightphone.sdk.audio.DefaultLightAudio
+import com.thelightphone.sdk.audio.LightAudio
+import com.thelightphone.sdk.audio.LightAudioPlayer
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
@@ -56,6 +59,7 @@ import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -67,6 +71,7 @@ import java.util.Locale
 
 class EntryDetailViewModel(
     private val repository: JournalRepository,
+    audio: LightAudio,
     private val entryId: Long,
 ) : LightViewModel<Unit>() {
 
@@ -76,11 +81,54 @@ class EntryDetailViewModel(
     private val _confirmDelete = MutableStateFlow(false)
     val confirmDelete: StateFlow<Boolean> = _confirmDelete.asStateFlow()
 
+    private val _status = MutableStateFlow<String?>(null)
+    val status: StateFlow<String?> = _status.asStateFlow()
+
+    private val _needsKey = MutableStateFlow(false)
+    val needsKey: StateFlow<Boolean> = _needsKey.asStateFlow()
+
+    private val _transcribingItem = MutableStateFlow<String?>(null)
+    val transcribingItem: StateFlow<String?> = _transcribingItem.asStateFlow()
+
+    private val player: LightAudioPlayer = audio.newPlayer()
+    private var playerJob: Job? = null
+
+    private val _playingAudioFile = MutableStateFlow<String?>(null)
+    val playingAudioFile: StateFlow<String?> = _playingAudioFile.asStateFlow()
+
+    private val _playerIsPlaying = MutableStateFlow(false)
+    val playerIsPlaying: StateFlow<Boolean> = _playerIsPlaying.asStateFlow()
+
+    private val _playerPositionMs = MutableStateFlow(0L)
+    val playerPositionMs: StateFlow<Long> = _playerPositionMs.asStateFlow()
+
+    private val _playerDurationMs = MutableStateFlow(0L)
+    val playerDurationMs: StateFlow<Long> = _playerDurationMs.asStateFlow()
+
+    init {
+        playerJob = viewModelScope.launch {
+            launch { player.positionMs.collect(_playerPositionMs::emit) }
+            launch { player.durationMs.collect(_playerDurationMs::emit) }
+            launch { player.isPlaying.collect(_playerIsPlaying::emit) }
+        }
+    }
+
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
         viewModelScope.launch {
             _entry.value = repository.getEntryById(entryId)
         }
+    }
+
+    override fun onScreenHide(screen: SimpleLightScreen<Unit>) {
+        player.pause()
+        super.onScreenHide(screen)
+    }
+
+    override fun onCleared() {
+        playerJob?.cancel()
+        runCatching { player.release() }
+        super.onCleared()
     }
 
     fun toggleStar() {
@@ -95,41 +143,157 @@ class EntryDetailViewModel(
 
     fun delete(onDeleted: () -> Unit) {
         viewModelScope.launch {
+            player.stop()
             repository.deleteEntry(entryId)
             onDeleted()
         }
     }
 
     fun photoFile(relativeName: String): File = repository.getPhotoFile(relativeName)
+
+    fun togglePlayAudio(fileName: String) {
+        val file = repository.getAudioFile(fileName)
+        if (!file.exists()) {
+            _status.value = "Audio file missing."
+            return
+        }
+        if (_playingAudioFile.value == fileName) {
+            if (_playerIsPlaying.value) {
+                player.pause()
+            } else {
+                if (_playerDurationMs.value > 0L && _playerPositionMs.value >= _playerDurationMs.value) {
+                    player.seekTo(0L)
+                }
+                player.play()
+            }
+        } else {
+            player.stop()
+            _playingAudioFile.value = fileName
+            player.setSource(file)
+            player.play()
+        }
+    }
+
+    fun transcribeAudio(fileName: String) {
+        val current = _entry.value ?: return
+        if (_transcribingItem.value != null) return
+        _transcribingItem.value = fileName
+        _needsKey.value = false
+        _status.value = "Transcribing voice memo…"
+        viewModelScope.launch {
+            val settings = repository.getSettings()
+            val result = TranscriptionService.transcribeAudio(repository.getAudioFile(fileName), settings)
+            _transcribingItem.value = null
+            when (result) {
+                is TranscriptionResult.Success -> {
+                    val updated = current.copy(
+                        body = TranscriptionService.mergeTranscriptIntoBody(current.body, result.text),
+                    )
+                    repository.saveEntry(updated)
+                    _entry.value = repository.getEntryById(entryId) ?: updated
+                    _status.value = "Transcript saved"
+                }
+                is TranscriptionResult.Error -> {
+                    _needsKey.value = result.missingKey
+                    _status.value = result.message
+                }
+            }
+        }
+    }
+
+    fun transcribePhoto(fileName: String) {
+        val current = _entry.value ?: return
+        if (_transcribingItem.value != null) return
+        _transcribingItem.value = fileName
+        _needsKey.value = false
+        _status.value = "Reading journal page…"
+        viewModelScope.launch {
+            val settings = repository.getSettings()
+            val result = TranscriptionService.transcribeImage(repository.getPhotoFile(fileName), settings)
+            _transcribingItem.value = null
+            when (result) {
+                is TranscriptionResult.Success -> {
+                    val updated = current.copy(
+                        body = TranscriptionService.mergeTranscriptIntoBody(current.body, result.text),
+                    )
+                    repository.saveEntry(updated)
+                    _entry.value = repository.getEntryById(entryId) ?: updated
+                    _status.value = "Page text saved"
+                }
+                is TranscriptionResult.Error -> {
+                    _needsKey.value = result.missingKey
+                    _status.value = result.message
+                }
+            }
+        }
+    }
+
+    fun transcribeAllPhotos() {
+        val current = _entry.value ?: return
+        if (_transcribingItem.value != null || current.photoFiles.isEmpty()) return
+        _transcribingItem.value = "__ALL_PHOTOS__"
+        _needsKey.value = false
+        viewModelScope.launch {
+            val settings = repository.getSettings()
+            var body = current.body
+            var succeeded = 0
+            for ((index, photo) in current.photoFiles.withIndex()) {
+                _status.value = "Reading page ${index + 1} of ${current.photoFiles.size}…"
+                when (val res = TranscriptionService.transcribeImage(repository.getPhotoFile(photo), settings)) {
+                    is TranscriptionResult.Success -> {
+                        body = TranscriptionService.mergeTranscriptIntoBody(body, res.text)
+                        succeeded++
+                    }
+                    is TranscriptionResult.Error -> {
+                        _transcribingItem.value = null
+                        _needsKey.value = res.missingKey
+                        _status.value = res.message
+                        if (succeeded > 0) {
+                            val partial = current.copy(body = body)
+                            repository.saveEntry(partial)
+                            _entry.value = repository.getEntryById(entryId) ?: partial
+                        }
+                        return@launch
+                    }
+                }
+            }
+            val updated = current.copy(body = body)
+            repository.saveEntry(updated)
+            _entry.value = repository.getEntryById(entryId) ?: updated
+            _transcribingItem.value = null
+            _status.value = "Transcribed $succeeded ${if (succeeded == 1) "page" else "pages"}"
+        }
+    }
 }
 
 class EntryDetailScreen(
-    sealedActivity: SealedLightActivity,
+    private val sealedActivity: SealedLightActivity,
     private val entryId: Long,
 ) : LightScreen<Unit, EntryDetailViewModel>(sealedActivity) {
 
-    private val repository = JournalRepository.getInstance(
-        dbProvider = {
-            lightContext.buildDatabase(
-                JournalDatabase::class.java,
-                JournalRepository.DATABASE_NAME,
-            ) {
-                fallbackToDestructiveMigration(true)
-            }
-        },
-        filesDir = lightContext.filesDir,
-    )
+    private val repository = JournalRepository.open(lightContext)
 
     override val viewModelClass: Class<EntryDetailViewModel>
         get() = EntryDetailViewModel::class.java
 
-    override fun createViewModel() = EntryDetailViewModel(repository, entryId)
+    override fun createViewModel() = EntryDetailViewModel(
+        repository = repository,
+        audio = DefaultLightAudio(sealedActivity),
+        entryId = entryId,
+    )
 
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
         val entry by viewModel.entry.collectAsState()
         val confirmDelete by viewModel.confirmDelete.collectAsState()
+        val status by viewModel.status.collectAsState()
+        val needsKey by viewModel.needsKey.collectAsState()
+        val transcribingItem by viewModel.transcribingItem.collectAsState()
+        val playingAudioFile by viewModel.playingAudioFile.collectAsState()
+        val playerIsPlaying by viewModel.playerIsPlaying.collectAsState()
+        val playerPositionMs by viewModel.playerPositionMs.collectAsState()
+        val playerDurationMs by viewModel.playerDurationMs.collectAsState()
         var zoomedPhotoName by remember { mutableStateOf<String?>(null) }
 
         LightTheme(colors = themeColors) {
@@ -175,7 +339,7 @@ class EntryDetailScreen(
                                 modifier = Modifier.fillMaxSize(),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                LightText(text = "Loading entry...", variant = LightTextVariant.Detail, lighten = true)
+                                LightText(text = "Loading…", variant = LightTextVariant.Detail, lighten = true)
                             }
                         } else {
                             val dateFmt = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.US)
@@ -188,8 +352,38 @@ class EntryDetailScreen(
                                     .padding(start = sidePad),
                             ) {
                                 Spacer(modifier = Modifier.height(6.dp))
+
+                                status?.let { msg ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(end = sidePad, bottom = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        LightText(
+                                            text = msg,
+                                            variant = LightTextVariant.Detail,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (needsKey) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .padding(start = 8.dp)
+                                                    .border(1.dp, content.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                                                    .lightClickable {
+                                                        navigateTo(screenFactory = { act -> ImportExportScreen(act) })
+                                                    }
+                                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                            ) {
+                                                LightText(text = "Set Key", variant = LightTextVariant.Detail)
+                                            }
+                                        }
+                                    }
+                                }
+
                                 LightText(
-                                    text = "${dateFmt.format(current.createdAtEpochMs)} • ${timeFmt.format(current.createdAtEpochMs)}",
+                                    text = "${dateFmt.format(current.createdAtEpochMs)} · ${timeFmt.format(current.createdAtEpochMs)}",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                     modifier = Modifier.padding(end = sidePad),
@@ -203,16 +397,15 @@ class EntryDetailScreen(
                                     )
                                 }
 
-                                // Context Strip (Location, Weather, Mood, Circumstances)
                                 val metaLines = listOfNotNull(
                                     current.locationName.takeIf { it.isNotBlank() },
                                     current.weatherSummary.takeIf { it.isNotBlank() },
-                                    current.mood.takeIf { it != JournalMood.NONE }?.let { "Mood: ${it.label}" },
+                                    current.mood.takeIf { it != JournalMood.NONE }?.label,
                                     current.circumstances.takeIf { it.isNotBlank() },
                                 )
                                 if (metaLines.isNotEmpty()) {
                                     LightText(
-                                        text = metaLines.joinToString(" • "),
+                                        text = metaLines.joinToString(" · "),
                                         variant = LightTextVariant.Detail,
                                         lighten = true,
                                         modifier = Modifier.padding(end = sidePad, top = 6.dp),
@@ -242,23 +435,88 @@ class EntryDetailScreen(
                                     )
                                 }
 
-                                // Attached Photos (Physical Journal Pages or Memories)
-                                if (current.photoFiles.isNotEmpty()) {
+                                // Voice Memos
+                                if (current.audioFiles.isNotEmpty()) {
                                     Spacer(modifier = Modifier.height(16.dp))
                                     LightText(
-                                        text = "ATTACHED PHOTOS (${current.photoFiles.size}) — TAP TO ZOOM",
+                                        text = "VOICE MEMOS (${current.audioFiles.size})",
                                         variant = LightTextVariant.Detail,
                                         lighten = true,
                                         modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
                                     )
-                                    current.photoFiles.forEach { fileName ->
+                                    current.audioFiles.forEachIndexed { idx, fileName ->
+                                        VoiceMemoRow(
+                                            index = idx,
+                                            isActive = playingAudioFile == fileName,
+                                            isPlaying = playerIsPlaying,
+                                            positionMs = playerPositionMs,
+                                            durationMs = playerDurationMs,
+                                            isTranscribing = transcribingItem == fileName,
+                                            onTogglePlay = { viewModel.togglePlayAudio(fileName) },
+                                            onTranscribe = { viewModel.transcribeAudio(fileName) },
+                                            modifier = Modifier.padding(end = sidePad, bottom = 8.dp),
+                                        )
+                                    }
+                                }
+
+                                // Attached Photos
+                                if (current.photoFiles.isNotEmpty()) {
+                                    Spacer(modifier = Modifier.height(16.dp))
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(end = sidePad, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        LightText(
+                                            text = "PHOTOS (${current.photoFiles.size})",
+                                            variant = LightTextVariant.Detail,
+                                            lighten = true,
+                                        )
+                                        if (current.photoFiles.size > 1) {
+                                            val allBusy = transcribingItem == "__ALL_PHOTOS__"
+                                            Box(
+                                                modifier = Modifier
+                                                    .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                                                    .lightClickable { if (!allBusy) viewModel.transcribeAllPhotos() }
+                                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                            ) {
+                                                LightText(
+                                                    text = if (allBusy) "Reading…" else "Transcribe All",
+                                                    variant = LightTextVariant.Detail,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    current.photoFiles.forEachIndexed { idx, fileName ->
                                         JournalPhotoThumbnail(
                                             file = viewModel.photoFile(fileName),
                                             onClick = { zoomedPhotoName = fileName },
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(end = sidePad, bottom = 10.dp),
+                                                .padding(end = sidePad, bottom = 6.dp),
                                         )
+                                        val busy = transcribingItem == fileName || transcribingItem == "__ALL_PHOTOS__"
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(end = sidePad, bottom = 12.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            DetailActionBtn(
+                                                label = if (busy) "Reading Page ${idx + 1}…" else "Transcribe Text",
+                                                modifier = Modifier.weight(1f),
+                                            ) {
+                                                if (!busy) viewModel.transcribePhoto(fileName)
+                                            }
+                                            DetailActionBtn(
+                                                label = "Zoom",
+                                                modifier = Modifier.weight(0.6f),
+                                            ) {
+                                                zoomedPhotoName = fileName
+                                            }
+                                        }
                                     }
                                 }
 
@@ -272,13 +530,15 @@ class EntryDetailScreen(
                                     )
                                 }
 
-                                Spacer(modifier = Modifier.height(10.dp))
-                                LightText(
-                                    text = "Source: ${current.sourceApp}",
-                                    variant = LightTextVariant.Detail,
-                                    lighten = true,
-                                    modifier = Modifier.padding(end = sidePad),
-                                )
+                                if (current.sourceApp.isNotBlank() && current.sourceApp != "Light Journal") {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    LightText(
+                                        text = current.sourceApp,
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        modifier = Modifier.padding(end = sidePad),
+                                    )
+                                }
 
                                 Spacer(modifier = Modifier.height(16.dp))
                                 HorizontalDivider(
@@ -294,7 +554,7 @@ class EntryDetailScreen(
                                         .padding(end = sidePad, bottom = 20.dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    DetailActionBtn("Edit Entry", Modifier.weight(1f)) {
+                                    DetailActionBtn("Edit", Modifier.weight(1f)) {
                                         navigateTo(screenFactory = { act ->
                                             EntryEditorScreen(act, entryId = current.id)
                                         })
@@ -350,7 +610,7 @@ private fun JournalPhotoThumbnail(
             )
         } else {
             LightText(
-                text = if (file.exists()) "Loading image..." else "Image file missing",
+                text = if (file.exists()) "Loading…" else "Image missing",
                 variant = LightTextVariant.Detail,
                 lighten = true,
                 modifier = Modifier.padding(vertical = 24.dp),
@@ -407,11 +667,10 @@ private fun ZoomableJournalPhotoViewer(
             }
         } else {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                LightText(text = "Loading high-res page...", variant = LightTextVariant.Detail, lighten = true)
+                LightText(text = "Loading…", variant = LightTextVariant.Detail, lighten = true)
             }
         }
 
-        // Minimal floating close + reset bar
         Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
@@ -459,7 +718,7 @@ private fun DetailActionBtn(
                 shape = RoundedCornerShape(5.dp),
             )
             .lightClickable(onClick = onClick)
-            .padding(vertical = 9.dp),
+            .padding(vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         LightText(text = label, variant = LightTextVariant.Detail)

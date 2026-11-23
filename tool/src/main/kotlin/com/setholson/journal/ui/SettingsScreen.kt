@@ -27,16 +27,17 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.ReminderAlarmController
+import com.setholson.journal.data.TranscriptionResult
+import com.setholson.journal.data.TranscriptionService
 import com.setholson.journal.data.WeatherContextService
-import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.model.CitySearchResult
 import com.setholson.journal.model.JournalSettings
 import com.setholson.journal.model.JournalStats
+import com.setholson.journal.model.TranscriptionProvider
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
-import com.thelightphone.sdk.buildDatabase
 import com.thelightphone.sdk.rememberKeyboardOptions
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
@@ -55,6 +56,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+enum class SettingsEditorMode {
+    CITY_SEARCH,
+    API_KEY,
+}
+
 class SettingsViewModel(
     private val repository: JournalRepository,
 ) : LightViewModel<Unit>() {
@@ -65,14 +71,17 @@ class SettingsViewModel(
     private val _stats = MutableStateFlow(JournalStats())
     val stats: StateFlow<JournalStats> = _stats.asStateFlow()
 
-    private val _isSearchingCity = MutableStateFlow(false)
-    val isSearchingCity: StateFlow<Boolean> = _isSearchingCity.asStateFlow()
+    private val _editorMode = MutableStateFlow<SettingsEditorMode?>(null)
+    val editorMode: StateFlow<SettingsEditorMode?> = _editorMode.asStateFlow()
 
     private val _cityResults = MutableStateFlow<List<CitySearchResult>>(emptyList())
     val cityResults: StateFlow<List<CitySearchResult>> = _cityResults.asStateFlow()
 
     private val _cityStatus = MutableStateFlow<String?>(null)
     val cityStatus: StateFlow<String?> = _cityStatus.asStateFlow()
+
+    private val _transcriptionStatus = MutableStateFlow<String?>(null)
+    val transcriptionStatus: StateFlow<String?> = _transcriptionStatus.asStateFlow()
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
@@ -88,35 +97,66 @@ class SettingsViewModel(
         viewModelScope.launch { repository.saveSettings(next) }
     }
 
-    fun openCitySearch() {
-        _isSearchingCity.value = true
+    fun openEditor(mode: SettingsEditorMode) {
+        _editorMode.value = mode
     }
 
-    fun closeCitySearch() {
-        _isSearchingCity.value = false
+    fun closeEditor() {
+        _editorMode.value = null
     }
 
     fun searchCity(query: String) {
-        _isSearchingCity.value = false
+        _editorMode.value = null
         val trimmed = query.trim()
         if (trimmed.length < 2) return
         viewModelScope.launch {
-            _cityStatus.value = "Searching \"$trimmed\"..."
+            _cityStatus.value = "Searching…"
             val found = WeatherContextService.searchCities(trimmed)
             _cityResults.value = found
-            _cityStatus.value = if (found.isEmpty()) "No matching cities found (check Wi-Fi)." else "Tap your city below:"
+            _cityStatus.value = if (found.isEmpty()) "No matches." else null
         }
     }
 
     fun selectCity(city: CitySearchResult) {
         _cityResults.value = emptyList()
-        _cityStatus.value = "Default location set to ${city.displayName}"
+        _cityStatus.value = null
         update {
             it.copy(
                 defaultCity = city.displayName,
                 defaultLatitude = city.latitude,
                 defaultLongitude = city.longitude,
             )
+        }
+    }
+
+    fun saveApiKey(rawKey: String) {
+        _editorMode.value = null
+        val cleaned = rawKey.trim()
+        update { it.copy(transcriptionApiKey = cleaned) }
+        _transcriptionStatus.value = if (cleaned.isEmpty()) "Key cleared" else "Key saved"
+    }
+
+    fun toggleTranscriptionProvider() {
+        val current = TranscriptionProvider.fromId(_settings.value.transcriptionProvider)
+        val next = if (current == TranscriptionProvider.GEMINI) TranscriptionProvider.OPENAI else TranscriptionProvider.GEMINI
+        update { it.copy(transcriptionProvider = next.id) }
+        _transcriptionStatus.value = null
+    }
+
+    fun clearApiKey() {
+        update { it.copy(transcriptionApiKey = "") }
+        _transcriptionStatus.value = "Key cleared"
+    }
+
+    fun testTranscriptionKey() {
+        val s = _settings.value
+        val provider = TranscriptionProvider.fromId(s.transcriptionProvider)
+        viewModelScope.launch {
+            _transcriptionStatus.value = "Testing ${provider.label}…"
+            when (val res = TranscriptionService.testConnection(provider, s.transcriptionApiKey)) {
+                is TranscriptionResult.Success -> _transcriptionStatus.value = "${provider.label} ready"
+                is TranscriptionResult.Error -> _transcriptionStatus.value = res.message
+            }
         }
     }
 
@@ -141,17 +181,7 @@ class SettingsScreen(
     private val sealedActivity: SealedLightActivity,
 ) : LightScreen<Unit, SettingsViewModel>(sealedActivity) {
 
-    private val repository = JournalRepository.getInstance(
-        dbProvider = {
-            lightContext.buildDatabase(
-                JournalDatabase::class.java,
-                JournalRepository.DATABASE_NAME,
-            ) {
-                fallbackToDestructiveMigration(true)
-            }
-        },
-        filesDir = lightContext.filesDir,
-    )
+    private val repository = JournalRepository.open(lightContext)
 
     override val viewModelClass: Class<SettingsViewModel>
         get() = SettingsViewModel::class.java
@@ -166,12 +196,13 @@ class SettingsScreen(
         val themeColors by LightThemeController.colors.collectAsState()
         val settings by viewModel.settings.collectAsState()
         val stats by viewModel.stats.collectAsState()
-        val isSearchingCity by viewModel.isSearchingCity.collectAsState()
+        val editorMode by viewModel.editorMode.collectAsState()
         val cityResults by viewModel.cityResults.collectAsState()
         val cityStatus by viewModel.cityStatus.collectAsState()
+        val transcriptionStatus by viewModel.transcriptionStatus.collectAsState()
         val isDark = LightThemeController.isDarkTheme
 
-        val textFieldState = rememberTextFieldState(settings.defaultCity)
+        val textFieldState = rememberTextFieldState("")
         val keyboardOptionsFlow = rememberKeyboardOptions()
 
         LightTheme(colors = themeColors) {
@@ -184,160 +215,250 @@ class SettingsScreen(
                     .fillMaxSize()
                     .background(bg)
                     .swipeToBack {
-                        if (isSearchingCity) viewModel.closeCitySearch() else goBack()
+                        if (editorMode != null) viewModel.closeEditor() else goBack()
                     },
             ) {
-                if (isSearchingCity) {
-                    JournalCenteredInputComposer(
-                        title = "Default City",
-                        state = textFieldState,
-                        keyboardOptionsFlow = keyboardOptionsFlow,
-                        vibrator = sealedActivity.vibrator,
-                        submitLabel = "Search",
-                        placeholder = "City name (e.g. Denver)",
-                        initialCaps = true,
-                        onSubmit = { text -> viewModel.searchCity(text) },
-                        onBack = { viewModel.closeCitySearch() },
-                        editorKey = "settings-city",
-                    )
-                } else {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        LightTopBar(
-                            leftButton = LightBarButton.LightIcon(
-                                icon = LightIcons.BACK,
-                                onClick = { goBack() },
-                            ),
-                            center = LightTopBarCenter.Text("Settings"),
-                            modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
+                when (editorMode) {
+                    SettingsEditorMode.CITY_SEARCH -> {
+                        JournalCenteredInputComposer(
+                            title = "Default City",
+                            state = textFieldState,
+                            keyboardOptionsFlow = keyboardOptionsFlow,
+                            vibrator = sealedActivity.vibrator,
+                            submitLabel = "Search",
+                            placeholder = "City name",
+                            initialCaps = true,
+                            onSubmit = { text -> viewModel.searchCity(text) },
+                            onBack = { viewModel.closeEditor() },
+                            editorKey = "settings-city",
                         )
-
-                        LightScrollView(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .padding(start = sidePad),
-                        ) {
-                            Spacer(modifier = Modifier.height(6.dp))
-
-                            LightText(
-                                text = "LOCATION & WEATHER CONTEXT",
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
+                    }
+                    SettingsEditorMode.API_KEY -> {
+                        JournalCenteredInputComposer(
+                            title = "API Key",
+                            state = textFieldState,
+                            keyboardOptionsFlow = keyboardOptionsFlow,
+                            vibrator = sealedActivity.vibrator,
+                            submitLabel = "Save",
+                            placeholder = "Paste or type API key",
+                            initialCaps = false,
+                            onSubmit = { text -> viewModel.saveApiKey(text) },
+                            onBack = { viewModel.closeEditor() },
+                            editorKey = "settings-apikey",
+                        )
+                    }
+                    null -> {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            LightTopBar(
+                                leftButton = LightBarButton.LightIcon(
+                                    icon = LightIcons.BACK,
+                                    onClick = { goBack() },
+                                ),
+                                center = LightTopBarCenter.Text("Settings"),
+                                modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                             )
 
-                            SettingsActionRow(
-                                title = "Default City",
-                                subtitle = settings.defaultCity.ifBlank { "Tap to set city for automatic weather & location" },
-                                badge = "Set",
-                                onClick = {
-                                    textFieldState.setTextAndPlaceCursorAtEnd("")
-                                    viewModel.openCitySearch()
-                                },
-                                modifier = Modifier.padding(end = sidePad),
-                            )
+                            LightScrollView(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .padding(start = sidePad),
+                            ) {
+                                Spacer(modifier = Modifier.height(6.dp))
 
-                            cityStatus?.let { msg ->
                                 LightText(
-                                    text = msg,
+                                    text = "CONTEXT",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
-                                    modifier = Modifier.padding(end = sidePad, top = 4.dp, bottom = 4.dp),
+                                    modifier = Modifier.padding(end = sidePad, bottom = 4.dp),
                                 )
-                            }
 
-                            cityResults.forEach { city ->
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(end = sidePad)
-                                        .lightClickable { viewModel.selectCity(city) }
-                                        .padding(vertical = 8.dp),
-                                ) {
-                                    LightText(text = city.displayName, variant = LightTextVariant.Paragraph)
-                                }
-                                HorizontalDivider(
-                                    thickness = 0.5.dp,
-                                    color = content.copy(alpha = 0.16f),
+                                SettingsActionRow(
+                                    title = "Default City",
+                                    subtitle = settings.defaultCity.ifBlank { "Not set" },
+                                    badge = "Set",
+                                    onClick = {
+                                        textFieldState.setTextAndPlaceCursorAtEnd("")
+                                        viewModel.openEditor(SettingsEditorMode.CITY_SEARCH)
+                                    },
                                     modifier = Modifier.padding(end = sidePad),
                                 )
+
+                                cityStatus?.let { msg ->
+                                    LightText(
+                                        text = msg,
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        modifier = Modifier.padding(end = sidePad, top = 2.dp, bottom = 4.dp),
+                                    )
+                                }
+
+                                cityResults.forEach { city ->
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(end = sidePad)
+                                            .lightClickable { viewModel.selectCity(city) }
+                                            .padding(vertical = 8.dp),
+                                    ) {
+                                        LightText(text = city.displayName, variant = LightTextVariant.Paragraph)
+                                    }
+                                    HorizontalDivider(
+                                        thickness = 0.5.dp,
+                                        color = content.copy(alpha = 0.16f),
+                                        modifier = Modifier.padding(end = sidePad),
+                                    )
+                                }
+
+                                SettingsActionRow(
+                                    title = "Auto Weather",
+                                    subtitle = "Stamp on new entries",
+                                    badge = if (settings.autoFetchWeather) "ON" else "OFF",
+                                    onClick = { viewModel.toggleAutoWeather() },
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                SettingsActionRow(
+                                    title = "Temperature",
+                                    subtitle = if (settings.useCelsius) "Celsius" else "Fahrenheit",
+                                    badge = if (settings.useCelsius) "°C" else "°F",
+                                    onClick = { viewModel.toggleUnits() },
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                Spacer(modifier = Modifier.height(14.dp))
+                                LightText(
+                                    text = "TRANSCRIPTION",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(end = sidePad, bottom = 4.dp),
+                                )
+
+                                val provider = TranscriptionProvider.fromId(settings.transcriptionProvider)
+                                SettingsActionRow(
+                                    title = "Provider",
+                                    subtitle = "Voice memos & notebook photos",
+                                    badge = provider.label,
+                                    onClick = { viewModel.toggleTranscriptionProvider() },
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                SettingsActionRow(
+                                    title = "API Key",
+                                    subtitle = TranscriptionService.maskApiKey(settings.transcriptionApiKey),
+                                    badge = if (TranscriptionService.isConfigured(settings)) "Edit" else "Set",
+                                    onClick = {
+                                        textFieldState.setTextAndPlaceCursorAtEnd(settings.transcriptionApiKey)
+                                        viewModel.openEditor(SettingsEditorMode.API_KEY)
+                                    },
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = sidePad, top = 4.dp, bottom = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    SettingsMiniButton("Paste via Wi-Fi", Modifier.weight(1.2f)) {
+                                        navigateTo(screenFactory = { act -> ImportExportScreen(act) })
+                                    }
+                                    if (TranscriptionService.isConfigured(settings)) {
+                                        SettingsMiniButton("Test", Modifier.weight(0.7f)) {
+                                            viewModel.testTranscriptionKey()
+                                        }
+                                        SettingsMiniButton("Clear", Modifier.weight(0.7f)) {
+                                            viewModel.clearApiKey()
+                                        }
+                                    }
+                                }
+
+                                transcriptionStatus?.let { msg ->
+                                    LightText(
+                                        text = msg,
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        modifier = Modifier.padding(end = sidePad, top = 2.dp, bottom = 4.dp),
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(14.dp))
+                                LightText(
+                                    text = "GENERAL",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(end = sidePad, bottom = 4.dp),
+                                )
+
+                                SettingsActionRow(
+                                    title = "Reminders",
+                                    subtitle = buildString {
+                                        val j = if (settings.journalReminderEnabled) {
+                                            "Journal ${formatTime12h(settings.journalReminderHour, settings.journalReminderMinute)}"
+                                        } else {
+                                            "Journal off"
+                                        }
+                                        val m = if (settings.meditationReminderEnabled) {
+                                            "Meditate ${formatTime12h(settings.meditationReminderHour, settings.meditationReminderMinute)}"
+                                        } else {
+                                            "Meditate off"
+                                        }
+                                        append("$j · $m")
+                                    },
+                                    badge = "Edit",
+                                    onClick = {
+                                        navigateTo(screenFactory = { act -> WellnessScreen(act, initialTab = WellnessTab.REMINDERS) })
+                                    },
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                SettingsActionRow(
+                                    title = "Theme",
+                                    subtitle = if (isDark) "Dark" else "Light",
+                                    badge = if (isDark) "Dark" else "Light",
+                                    onClick = { viewModel.toggleTheme() },
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                Spacer(modifier = Modifier.height(14.dp))
+                                LightText(
+                                    text = "STATS",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(end = sidePad, bottom = 4.dp),
+                                )
+
+                                LightText(
+                                    text = "${stats.totalEntries} entries · ${stats.entriesWithAudio} voice · ${stats.entriesWithPhotos} photos\n" +
+                                        "Streak: ${stats.currentStreakDays}d (best ${stats.longestStreakDays}d) · ${stats.totalMeditationMinutes}m calm",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                    modifier = Modifier.padding(end = sidePad, bottom = 22.dp),
+                                )
                             }
-
-                            SettingsActionRow(
-                                title = "Auto-Stamp Weather on New Entry",
-                                subtitle = "Captures current temperature & sky conditions when online",
-                                badge = if (settings.autoFetchWeather) "ON" else "OFF",
-                                onClick = { viewModel.toggleAutoWeather() },
-                                modifier = Modifier.padding(end = sidePad),
-                            )
-
-                            SettingsActionRow(
-                                title = "Temperature Unit",
-                                subtitle = if (settings.useCelsius) "Celsius (°C)" else "Fahrenheit (°F)",
-                                badge = if (settings.useCelsius) "°C" else "°F",
-                                onClick = { viewModel.toggleUnits() },
-                                modifier = Modifier.padding(end = sidePad),
-                            )
-
-                            Spacer(modifier = Modifier.height(16.dp))
-                            LightText(
-                                text = "ROUTINES & DISPLAY",
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
-                            )
-
-                            SettingsActionRow(
-                                title = "Daily Reminders & Wellness",
-                                subtitle = buildString {
-                                    val j = if (settings.journalReminderEnabled) {
-                                        "Journal ${formatTime12h(settings.journalReminderHour, settings.journalReminderMinute)}"
-                                    } else {
-                                        "Journal off"
-                                    }
-                                    val m = if (settings.meditationReminderEnabled) {
-                                        "Meditation ${formatTime12h(settings.meditationReminderHour, settings.meditationReminderMinute)}"
-                                    } else {
-                                        "Meditation off"
-                                    }
-                                    append("$j • $m")
-                                },
-                                badge = "Edit",
-                                onClick = {
-                                    navigateTo(screenFactory = { act -> WellnessScreen(act) })
-                                },
-                                modifier = Modifier.padding(end = sidePad),
-                            )
-
-                            SettingsActionRow(
-                                title = "Display Theme",
-                                subtitle = if (isDark) "OLED Dark (Battery Saver)" else "Light Mode",
-                                badge = if (isDark) "Dark" else "Light",
-                                onClick = { viewModel.toggleTheme() },
-                                modifier = Modifier.padding(end = sidePad),
-                            )
-
-                            Spacer(modifier = Modifier.height(16.dp))
-                            LightText(
-                                text = "YOUR JOURNAL STATS",
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
-                            )
-
-                            LightText(
-                                text = "Entries: ${stats.totalEntries} • With Photos: ${stats.entriesWithPhotos}\n" +
-                                    "Current Streak: ${stats.currentStreakDays} days • Longest: ${stats.longestStreakDays} days\n" +
-                                    "Mindfulness Logged: ${stats.totalMeditationMinutes} minutes",
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                                modifier = Modifier.padding(end = sidePad, bottom = 22.dp),
-                            )
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsMiniButton(
+    label: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val content = LightThemeTokens.colors.content
+    Box(
+        modifier = modifier
+            .border(1.dp, content.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+            .lightClickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text = label, fontSize = 11.sp, color = content)
     }
 }
 
@@ -354,7 +475,7 @@ private fun SettingsActionRow(
         modifier = modifier
             .fillMaxWidth()
             .lightClickable(onClick = onClick)
-            .padding(vertical = 9.dp),
+            .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {

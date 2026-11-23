@@ -1,6 +1,7 @@
 package com.setholson.journal.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.HorizontalDivider
@@ -21,13 +23,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.ReminderAlarmController
-import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.model.JournalEntry
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
-import com.thelightphone.sdk.buildDatabase
 import com.thelightphone.sdk.rememberKeyboardOptions
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
@@ -51,6 +51,7 @@ import java.util.Locale
 enum class JournalFilter(val label: String) {
     ALL("All"),
     STARRED("Starred"),
+    VOICE("Voice"),
     PHOTOS("Photos"),
     ON_THIS_DAY("On This Day"),
 }
@@ -103,6 +104,7 @@ class JournalSearchViewModel(
                 query = q,
                 onlyStarred = f == JournalFilter.STARRED,
                 onlyPhotos = f == JournalFilter.PHOTOS,
+                onlyAudio = f == JournalFilter.VOICE,
                 onlyOnThisDay = f == JournalFilter.ON_THIS_DAY,
             )
         }
@@ -113,17 +115,7 @@ class JournalSearchScreen(
     private val sealedActivity: SealedLightActivity,
 ) : LightScreen<Unit, JournalSearchViewModel>(sealedActivity) {
 
-    private val repository = JournalRepository.getInstance(
-        dbProvider = {
-            lightContext.buildDatabase(
-                JournalDatabase::class.java,
-                JournalRepository.DATABASE_NAME,
-            ) {
-                fallbackToDestructiveMigration(true)
-            }
-        },
-        filesDir = lightContext.filesDir,
-    )
+    private val repository = JournalRepository.open(lightContext)
 
     override val viewModelClass: Class<JournalSearchViewModel>
         get() = JournalSearchViewModel::class.java
@@ -159,12 +151,12 @@ class JournalSearchScreen(
             ) {
                 if (isEditing) {
                     JournalCenteredInputComposer(
-                        title = "Search Journal",
+                        title = "Search",
                         state = textFieldState,
                         keyboardOptionsFlow = keyboardOptionsFlow,
                         vibrator = sealedActivity.vibrator,
                         submitLabel = "Search",
-                        placeholder = "Words, tags, location, mood\u2026",
+                        placeholder = "Words, tags, location\u2026",
                         onSubmit = { text -> viewModel.submitQuery(text) },
                         onBack = { viewModel.closeEditor() },
                         editorKey = "journal-search",
@@ -188,7 +180,7 @@ class JournalSearchScreen(
                             LightTextField(
                                 label = "",
                                 value = query,
-                                placeholder = "Search text, tags, location, weather, mood...",
+                                placeholder = "Search entries…",
                                 onClick = {
                                     textFieldState.setTextAndPlaceCursorAtEnd(query)
                                     viewModel.openEditor()
@@ -200,6 +192,7 @@ class JournalSearchScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
                                 .padding(horizontal = sidePad, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {

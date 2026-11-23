@@ -13,6 +13,16 @@ enum class JournalMood(val label: String) {
     ANXIOUS("Anxious"),
 }
 
+enum class TranscriptionProvider(val id: String, val label: String) {
+    GEMINI("GEMINI", "Gemini"),
+    OPENAI("OPENAI", "OpenAI");
+
+    companion object {
+        fun fromId(raw: String): TranscriptionProvider =
+            entries.firstOrNull { it.id.equals(raw, ignoreCase = true) } ?: GEMINI
+    }
+}
+
 val CIRCUMSTANCE_PRESETS: List<String> = listOf(
     "Quiet Morning",
     "Evening",
@@ -46,6 +56,8 @@ data class JournalSettings(
     val lastReminderBannerTitle: String = "",
     val lastReminderBannerBody: String = "",
     val lastReminderBannerKind: String = "",
+    val transcriptionProvider: String = "GEMINI",
+    val transcriptionApiKey: String = "",
 )
 
 data class JournalEntry(
@@ -65,6 +77,7 @@ data class JournalEntry(
     val weatherSummary: String = "",
     val circumstances: String = "",
     val photoFiles: List<String> = emptyList(), // relative filenames in journal_photos/
+    val audioFiles: List<String> = emptyList(), // relative filenames in journal_audio/
     val starred: Boolean = false,
     val sourceApp: String = "Light Journal",
 )
@@ -75,6 +88,7 @@ data class JournalStats(
     val longestStreakDays: Int = 0,
     val totalMeditationMinutes: Int = 0,
     val entriesWithPhotos: Int = 0,
+    val entriesWithAudio: Int = 0,
 )
 
 data class ImportReport(
@@ -82,6 +96,7 @@ data class ImportReport(
     val photosImported: Int,
     val skippedDuplicates: Int,
     val sourceLabel: String,
+    val audioImported: Int = 0,
 )
 
 data class CitySearchResult(
@@ -98,7 +113,7 @@ enum class BreathingPattern(
     val exhaleSec: Int,
     val holdAfterExhaleSec: Int,
 ) {
-    BOX("Box 4-4-4-4", "Steady focus & calm", 4, 4, 4, 4),
-    CALM_478("Calm 4-7-8", "Relax before sleep", 4, 7, 8, 0),
-    DEEP_55("Deep 5-5", "Gentle centering", 5, 0, 5, 0),
+    BOX("Box 4-4-4-4", "Steady focus", 4, 4, 4, 4),
+    CALM_478("Calm 4-7-8", "Relax", 4, 7, 8, 0),
+    DEEP_55("Deep 5-5", "Centering", 5, 0, 5, 0),
 }

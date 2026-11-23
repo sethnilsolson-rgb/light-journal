@@ -36,6 +36,7 @@ private data class DayOneEntryDto(
     val location: DayOneLocationDto? = null,
     val weather: DayOneWeatherDto? = null,
     val photos: List<DayOnePhotoDto> = emptyList(),
+    val audios: List<DayOneAudioDto> = emptyList(),
 )
 
 @Serializable
@@ -59,13 +60,20 @@ private data class DayOnePhotoDto(
     val type: String = "jpeg",
 )
 
+@Serializable
+private data class DayOneAudioDto(
+    val identifier: String = "",
+    val md5: String = "",
+    val format: String = "m4a",
+)
+
 // -----------------------------------------------------------------------------
 // Light Journal Portable Backup DTOs
 // -----------------------------------------------------------------------------
 
 @Serializable
 data class LightJournalBackupDto(
-    val formatVersion: Int = 1,
+    val formatVersion: Int = 2,
     val exportedAtEpochMs: Long = System.currentTimeMillis(),
     val entries: List<LightJournalBackupEntryDto> = emptyList(),
 )
@@ -83,6 +91,7 @@ data class LightJournalBackupEntryDto(
     val weatherSummary: String = "",
     val circumstances: String = "",
     val photoFiles: List<String> = emptyList(),
+    val audioFiles: List<String> = emptyList(),
     val starred: Boolean = false,
     val sourceApp: String = "Light Journal",
 )
@@ -91,6 +100,7 @@ data class ParsedImportBatch(
     val entries: List<JournalEntry>,
     val extractedPhotoCount: Int,
     val sourceLabel: String,
+    val extractedAudioCount: Int = 0,
 )
 
 object JournalImportParser {
@@ -103,12 +113,19 @@ object JournalImportParser {
     private val dayOneMomentRegex = Regex("""!\[[^\]]*]\(dayone-moment://[^)]+\)\s*""")
     private val isoDatePrefixRegex = Regex("""(\d{4})[-_/](\d{1,2})[-_/](\d{1,2})""")
 
+    private val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "wav", "aac", "ogg", "opus", "3gp", "flac")
+
+    fun isAudioFileName(fileName: String): Boolean {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        return ext in AUDIO_EXTENSIONS
+    }
+
     fun parseDayOneJson(
         rawJson: String,
         availablePhotoMap: Map<String, String> = emptyMap(),
         useCelsius: Boolean = false,
+        availableAudioMap: Map<String, String> = emptyMap(),
     ): ParsedImportBatch {
-        // Check if this is our own Light Journal backup JSON first
         if (rawJson.contains("\"formatVersion\"") && rawJson.contains("\"body\"")) {
             val backup = runCatching { json.decodeFromString<LightJournalBackupDto>(rawJson) }.getOrNull()
             if (backup != null && backup.entries.isNotEmpty()) {
@@ -130,11 +147,12 @@ object JournalImportParser {
                         weatherSummary = dto.weatherSummary,
                         circumstances = dto.circumstances,
                         photoFiles = dto.photoFiles,
+                        audioFiles = dto.audioFiles,
                         starred = dto.starred,
                         sourceApp = dto.sourceApp.ifBlank { "Light Journal Backup" },
                     )
                 }
-                return ParsedImportBatch(mapped, 0, "Light Journal Backup")
+                return ParsedImportBatch(mapped, 0, "Light Journal Backup", 0)
             }
         }
 
@@ -143,7 +161,6 @@ object JournalImportParser {
             val epochMs = parseIsoTimestamp(dto.creationDate) ?: System.currentTimeMillis()
             val cal = calendarFromEpoch(epochMs)
 
-            // Unescape Day One markdown escapes and strip inline dayone-moment image tags
             val cleanedText = dto.text
                 .replace(dayOneMomentRegex, "")
                 .replace("\\.", ".")
@@ -178,6 +195,11 @@ object JournalImportParser {
                     ?: availablePhotoMap[photo.identifier.lowercase(Locale.US)]
             }.distinct()
 
+            val matchedAudios = dto.audios.mapNotNull { audio ->
+                availableAudioMap[audio.md5.lowercase(Locale.US)]
+                    ?: availableAudioMap[audio.identifier.lowercase(Locale.US)]
+            }.distinct()
+
             JournalEntry(
                 externalId = if (dto.uuid.isNotBlank()) "dayone_${dto.uuid}" else "dayone_$epochMs",
                 createdAtEpochMs = epochMs,
@@ -191,26 +213,31 @@ object JournalImportParser {
                 locationName = location,
                 weatherSummary = weather,
                 photoFiles = matchedPhotos,
+                audioFiles = matchedAudios,
                 starred = dto.starred,
                 sourceApp = "Day One",
             )
         }
-        return ParsedImportBatch(entries, availablePhotoMap.size, "Day One")
+        return ParsedImportBatch(entries, availablePhotoMap.size, "Day One", availableAudioMap.size)
     }
 
     /**
-     * Imports a Day One .zip export (or ZIP containing .json/.md/.txt + photos/).
+     * Imports a Day One .zip export (with photos/ and audios/) or ZIP containing .json/.md/.txt/audio.
      */
     fun parseZipExport(
         zipBytes: ByteArray,
         photosDir: File,
         useCelsius: Boolean = false,
+        audioDir: File? = null,
     ): ParsedImportBatch {
         if (!photosDir.exists()) photosDir.mkdirs()
+        audioDir?.let { if (!it.exists()) it.mkdirs() }
 
-        val extractedPhotoMap = mutableMapOf<String, String>() // lowercase baseName -> saved filename
+        val extractedPhotoMap = mutableMapOf<String, String>()
+        val extractedAudioMap = mutableMapOf<String, String>()
         val jsonPayloads = mutableListOf<String>()
-        val textNotes = mutableListOf<Pair<String, String>>() // filename -> text
+        val textNotes = mutableListOf<Pair<String, String>>()
+        val standaloneAudios = mutableListOf<Pair<String, String>>() // originalName -> savedFileName
 
         ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
             var entry = zis.nextEntry
@@ -229,6 +256,15 @@ object JournalImportParser {
                                 FileOutputStream(destFile).use { fos -> zis.copyTo(fos) }
                                 extractedPhotoMap[baseKey] = destName
                             }
+                            audioDir != null && isAudioFileName(lower) -> {
+                                val baseKey = entryName.substringBeforeLast('.').lowercase(Locale.US)
+                                val ext = entryName.substringAfterLast('.', "m4a").lowercase(Locale.US)
+                                val destName = "imp_audio_${baseKey.take(20)}_${UUID.randomUUID().toString().take(6)}.$ext"
+                                val destFile = File(audioDir, destName)
+                                FileOutputStream(destFile).use { fos -> zis.copyTo(fos) }
+                                extractedAudioMap[baseKey] = destName
+                                standaloneAudios += entryName to destName
+                            }
                             lower.endsWith(".json") -> {
                                 jsonPayloads += zis.readBytes().toString(Charsets.UTF_8)
                             }
@@ -246,15 +282,50 @@ object JournalImportParser {
         val allEntries = mutableListOf<JournalEntry>()
         jsonPayloads.forEach { raw ->
             runCatching {
-                allEntries += parseDayOneJson(raw, extractedPhotoMap, useCelsius).entries
+                allEntries += parseDayOneJson(raw, extractedPhotoMap, useCelsius, extractedAudioMap).entries
             }
         }
         textNotes.forEach { (name, text) ->
             allEntries += parseNoteFile(name, text)
         }
+        // If ZIP contained standalone voice memos (no Day One JSON linking them), create entries for them
+        if (jsonPayloads.isEmpty() && standaloneAudios.isNotEmpty()) {
+            standaloneAudios.forEach { (origName, savedName) ->
+                allEntries += parseStandaloneAudioEntry(origName, savedName)
+            }
+        }
 
-        val label = if (jsonPayloads.isNotEmpty()) "Day One ZIP" else "Notes ZIP"
-        return ParsedImportBatch(allEntries, extractedPhotoMap.size, label)
+        val label = when {
+            jsonPayloads.isNotEmpty() -> "Day One ZIP"
+            standaloneAudios.isNotEmpty() && textNotes.isEmpty() -> "Voice Memos ZIP"
+            else -> "Notes ZIP"
+        }
+        return ParsedImportBatch(allEntries, extractedPhotoMap.size, label, extractedAudioMap.size)
+    }
+
+    fun parseStandaloneAudioEntry(originalFileName: String, savedFileName: String): JournalEntry {
+        val detectedEpoch = extractDateFromText(originalFileName) ?: System.currentTimeMillis()
+        val cal = calendarFromEpoch(detectedEpoch)
+        val cleanTitle = originalFileName
+            .substringBeforeLast('.')
+            .replace(isoDatePrefixRegex, "")
+            .replace('_', ' ')
+            .replace('-', ' ')
+            .trim()
+            .ifBlank { "Voice Memo" }
+        val stableHash = (originalFileName + "|" + detectedEpoch).hashCode()
+        return JournalEntry(
+            externalId = "voice_${detectedEpoch / 86_400_000L}_$stableHash",
+            createdAtEpochMs = detectedEpoch,
+            updatedAtEpochMs = detectedEpoch,
+            year = cal.get(Calendar.YEAR),
+            month = cal.get(Calendar.MONTH) + 1,
+            dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
+            title = cleanTitle,
+            audioFiles = listOf(savedFileName),
+            tags = listOf("voice-memo"),
+            sourceApp = "Voice Memo Import",
+        )
     }
 
     /**
@@ -287,7 +358,7 @@ object JournalImportParser {
 
     fun exportBackupJson(entries: List<JournalEntry>): String {
         val dto = LightJournalBackupDto(
-            formatVersion = 1,
+            formatVersion = 2,
             exportedAtEpochMs = System.currentTimeMillis(),
             entries = entries.map { e ->
                 LightJournalBackupEntryDto(
@@ -302,6 +373,7 @@ object JournalImportParser {
                     weatherSummary = e.weatherSummary,
                     circumstances = e.circumstances,
                     photoFiles = e.photoFiles,
+                    audioFiles = e.audioFiles,
                     starred = e.starred,
                     sourceApp = e.sourceApp,
                 )
@@ -355,7 +427,7 @@ object JournalImportParser {
         return cal.timeInMillis
     }
 
-    private fun extractDateFromText(input: String): Long? = parseDateIsoToEpoch(input)
+    fun extractDateFromText(input: String): Long? = parseDateIsoToEpoch(input)
 
     private fun parseIsoTimestamp(raw: String): Long? {
         if (raw.isBlank()) return null

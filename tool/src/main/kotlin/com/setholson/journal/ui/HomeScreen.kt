@@ -31,7 +31,6 @@ import com.setholson.journal.data.JournalReminderScheduler
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.MeditationTimerController
 import com.setholson.journal.data.ReminderAlarmController
-import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.model.JournalEntry
 import com.setholson.journal.model.JournalMood
 import com.setholson.journal.model.JournalSettings
@@ -42,7 +41,6 @@ import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SealedLightContext
 import com.thelightphone.sdk.SimpleLightScreen
-import com.thelightphone.sdk.buildDatabase
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
@@ -103,7 +101,6 @@ class HomeViewModel(
             appliedDefaultOledDark = true
             LightThemeController.setDarkTheme()
         }
-        // Immediately silence any 30-second reminder chime/buzz when opening Journal
         ReminderAlarmController.stopAlarm()
         refresh()
     }
@@ -141,17 +138,7 @@ class HomeScreen(
     private val sealedActivity: SealedLightActivity,
 ) : LightScreen<Unit, HomeViewModel>(sealedActivity) {
 
-    private val repository = JournalRepository.getInstance(
-        dbProvider = {
-            lightContext.buildDatabase(
-                JournalDatabase::class.java,
-                JournalRepository.DATABASE_NAME,
-            ) {
-                fallbackToDestructiveMigration(true)
-            }
-        },
-        filesDir = lightContext.filesDir,
-    )
+    private val repository = JournalRepository.open(lightContext)
 
     override val viewModelClass: Class<HomeViewModel>
         get() = HomeViewModel::class.java
@@ -210,7 +197,7 @@ class HomeScreen(
                     ) {
                         Spacer(modifier = Modifier.height(6.dp))
 
-                        // Quick Action Strip
+                        // Quick Actions: Write & Voice on top, Wellness & Import below
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -225,8 +212,33 @@ class HomeScreen(
                                         EntryEditorScreen(act, entryId = null, initialPrompt = null)
                                     })
                                 },
-                                modifier = Modifier.weight(1.1f),
+                                modifier = Modifier.weight(1f),
                             )
+                            HomeActionButton(
+                                label = "+ Voice",
+                                primary = false,
+                                onClick = {
+                                    navigateTo(screenFactory = { act ->
+                                        EntryEditorScreen(
+                                            act,
+                                            entryId = null,
+                                            initialPrompt = null,
+                                            startWithVoiceRecorder = true,
+                                        )
+                                    })
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = sidePad),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
                             HomeActionButton(
                                 label = "Wellness",
                                 primary = false,
@@ -241,11 +253,10 @@ class HomeScreen(
                                 onClick = {
                                     navigateTo(screenFactory = { act -> ImportExportScreen(act) })
                                 },
-                                modifier = Modifier.weight(0.9f),
+                                modifier = Modifier.weight(1f),
                             )
                         }
 
-                        // Active screen-off meditation indicator
                         if (medRunning) {
                             val m = medRemainingSec / 60
                             val s = medRemainingSec % 60
@@ -265,7 +276,7 @@ class HomeScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = String.format(Locale.US, "Meditation running • %d:%02d left", m, s),
+                                    text = String.format(Locale.US, "Meditating · %d:%02d", m, s),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = bg,
@@ -279,7 +290,6 @@ class HomeScreen(
                             }
                         }
 
-                        // Delivered Reminder / Meditation Complete Banner
                         if (settings.lastReminderBannerTitle.isNotBlank()) {
                             Spacer(modifier = Modifier.height(8.dp))
                             Column(
@@ -342,19 +352,18 @@ class HomeScreen(
                                         .padding(horizontal = 10.dp, vertical = 4.dp),
                                 ) {
                                     LightText(
-                                        text = if (isMeditation) "Start Meditation" else "Write Entry",
+                                        text = if (isMeditation) "Meditate" else "Write",
                                         variant = LightTextVariant.Detail,
                                     )
                                 }
                             }
                         }
 
-                        // Quiet Stats Line
                         if (stats.totalEntries > 0 || stats.totalMeditationMinutes > 0) {
                             val statText = buildString {
                                 append("${stats.totalEntries} ${if (stats.totalEntries == 1) "entry" else "entries"}")
-                                if (stats.currentStreakDays > 0) append(" • ${stats.currentStreakDays}d streak")
-                                if (stats.totalMeditationMinutes > 0) append(" • ${stats.totalMeditationMinutes}m calm")
+                                if (stats.currentStreakDays > 0) append(" · ${stats.currentStreakDays}d streak")
+                                if (stats.totalMeditationMinutes > 0) append(" · ${stats.totalMeditationMinutes}m calm")
                             }
                             LightText(
                                 text = statText,
@@ -364,7 +373,6 @@ class HomeScreen(
                             )
                         }
 
-                        // ON THIS DAY (Previous Years)
                         if (onThisDay.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(14.dp))
                             LightText(
@@ -399,7 +407,7 @@ class HomeScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
                                         Text(
-                                            text = "$yrsLabel • ${past.year}",
+                                            text = "$yrsLabel · ${past.year}",
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Bold,
                                             color = content,
@@ -415,8 +423,13 @@ class HomeScreen(
                                     }
                                     Spacer(modifier = Modifier.height(4.dp))
                                     val preview = past.title.ifBlank { past.body.lineSequence().firstOrNull().orEmpty() }
+                                    val fallback = when {
+                                        past.audioFiles.isNotEmpty() -> "(Voice memo)"
+                                        past.photoFiles.isNotEmpty() -> "(Photo entry)"
+                                        else -> "Untitled"
+                                    }
                                     LightText(
-                                        text = preview.ifBlank { "(Photo entry)" },
+                                        text = preview.ifBlank { fallback },
                                         variant = LightTextVariant.Paragraph,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
@@ -425,7 +438,6 @@ class HomeScreen(
                             }
                         }
 
-                        // DAILY SUGGESTED PROMPT
                         Spacer(modifier = Modifier.height(14.dp))
                         Column(
                             modifier = Modifier
@@ -444,7 +456,7 @@ class HomeScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 LightText(
-                                    text = "DAILY PROMPT • ${dailyPrompt.category.uppercase(Locale.US)}",
+                                    text = "PROMPT · ${dailyPrompt.category.uppercase(Locale.US)}",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                 )
@@ -480,14 +492,13 @@ class HomeScreen(
                                     }
                                     .padding(horizontal = 10.dp, vertical = 5.dp),
                             ) {
-                                LightText(text = "Write on this prompt", variant = LightTextVariant.Detail)
+                                LightText(text = "Write", variant = LightTextVariant.Detail)
                             }
                         }
 
-                        // TIMELINE
                         Spacer(modifier = Modifier.height(18.dp))
                         LightText(
-                            text = "RECENT ENTRIES",
+                            text = "ENTRIES",
                             variant = LightTextVariant.Detail,
                             lighten = true,
                             modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
@@ -495,7 +506,7 @@ class HomeScreen(
 
                         if (entries.isEmpty()) {
                             LightText(
-                                text = "Your journal is quiet and ready. Tap '+ Write' to begin, or 'Import' to bring in Day One journals, notes, or photos of physical pages.",
+                                text = "No entries yet.",
                                 variant = LightTextVariant.Detail,
                                 lighten = true,
                                 modifier = Modifier.padding(end = sidePad, top = 4.dp, bottom = 20.dp),
@@ -503,7 +514,7 @@ class HomeScreen(
                         } else {
                             var lastMonthHeader = ""
                             val monthFmt = SimpleDateFormat("MMMM yyyy", Locale.US)
-                            val dayFmt = SimpleDateFormat("EEE, MMM d • h:mm a", Locale.US)
+                            val dayFmt = SimpleDateFormat("EEE, MMM d · h:mm a", Locale.US)
 
                             entries.forEach { entry ->
                                 val monthHeader = monthFmt.format(entry.createdAtEpochMs)
@@ -600,6 +611,14 @@ internal fun JournalEntryRow(
                 LightText(text = "★", variant = LightTextVariant.Detail)
                 Spacer(modifier = Modifier.width(6.dp))
             }
+            if (entry.audioFiles.isNotEmpty()) {
+                LightText(
+                    text = "[${entry.audioFiles.size} voice]",
+                    variant = LightTextVariant.Detail,
+                    lighten = true,
+                )
+                if (entry.photoFiles.isNotEmpty()) Spacer(modifier = Modifier.width(5.dp))
+            }
             if (entry.photoFiles.isNotEmpty()) {
                 LightText(
                     text = "[${entry.photoFiles.size} img]",
@@ -611,7 +630,13 @@ internal fun JournalEntryRow(
 
         val headline = entry.title.ifBlank {
             entry.body.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
-        }.ifBlank { "Untitled Entry" }
+        }.ifBlank {
+            when {
+                entry.audioFiles.isNotEmpty() -> "Voice Memo"
+                entry.photoFiles.isNotEmpty() -> "Photo Entry"
+                else -> "Untitled"
+            }
+        }
 
         LightText(
             text = headline,
@@ -637,7 +662,7 @@ internal fun JournalEntryRow(
             entry.locationName.takeIf { it.isNotBlank() },
             entry.weatherSummary.takeIf { it.isNotBlank() },
             entry.circumstances.takeIf { it.isNotBlank() },
-        ).joinToString(" • ")
+        ).joinToString(" · ")
 
         if (meta.isNotBlank()) {
             LightText(
