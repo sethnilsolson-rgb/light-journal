@@ -24,8 +24,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalRepository
+import com.setholson.journal.data.PhotoTranscriptionQueue
+import com.setholson.journal.data.TranscriptionService
 import com.setholson.journal.data.WifiJournalServer
 import com.setholson.journal.model.ImportReport
+import com.setholson.journal.model.PendingTranscription
+import com.setholson.journal.model.PendingTranscriptionStatus
 import com.thelightphone.sdk.LightMedia
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
@@ -73,21 +77,42 @@ class ImportExportViewModel(
     private val _selectedImageIds = MutableStateFlow<Set<Long>>(emptySet())
     val selectedImageIds: StateFlow<Set<Long>> = _selectedImageIds.asStateFlow()
 
+    private val _hasTranscriptionKey = MutableStateFlow(false)
+    val hasTranscriptionKey: StateFlow<Boolean> = _hasTranscriptionKey.asStateFlow()
+
+    val pendingTranscriptions: StateFlow<List<PendingTranscription>> = PhotoTranscriptionQueue.items
+    val isQueueProcessing: StateFlow<Boolean> = PhotoTranscriptionQueue.isProcessing
+
+    override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
+        super.onScreenShow(screen)
+        PhotoTranscriptionQueue.ensureLoaded(repository)
+        viewModelScope.launch {
+            _hasTranscriptionKey.value = TranscriptionService.isConfigured(repository.getSettings())
+        }
+    }
+
     private val wifiServer = WifiJournalServer(
         repository = repository,
         onImportComplete = { report ->
             _reports.value = listOf(report) + _reports.value
-            val extras = buildList {
-                if (report.photosImported > 0) add("${report.photosImported} photos")
-                if (report.audioImported > 0) add("${report.audioImported} voice")
-            }.joinToString(", ")
-            _status.value = buildString {
-                append("Imported ${report.entriesImported} entries")
-                if (extras.isNotEmpty()) append(" ($extras)")
+            if (report.sourceLabel == "Auto-Transcribe Queue") {
+                _status.value = "Queued ${report.photosImported} photo(s) for auto-transcription!"
+            } else {
+                val extras = buildList {
+                    if (report.photosImported > 0) add("${report.photosImported} photos")
+                    if (report.audioImported > 0) add("${report.audioImported} voice")
+                }.joinToString(", ")
+                _status.value = buildString {
+                    append("Imported ${report.entriesImported} entries")
+                    if (extras.isNotEmpty()) append(" ($extras)")
+                }
             }
         },
         onConfigSaved = { msg ->
             _status.value = msg
+            viewModelScope.launch {
+                _hasTranscriptionKey.value = TranscriptionService.isConfigured(repository.getSettings())
+            }
         },
     )
 
@@ -112,8 +137,9 @@ class ImportExportViewModel(
         _showAlbumImport.value = true
         _selectedImageIds.value = emptySet()
         viewModelScope.launch {
+            _hasTranscriptionKey.value = TranscriptionService.isConfigured(repository.getSettings())
             val imgs = withContext(Dispatchers.IO) {
-                runCatching { media.loadImages(limit = 60).items }.getOrDefault(emptyList())
+                runCatching { media.loadImages(limit = 150).items }.getOrDefault(emptyList())
             }
             _albumImages.value = imgs
         }
@@ -126,6 +152,35 @@ class ImportExportViewModel(
     fun toggleAlbumImage(id: Long) {
         val cur = _selectedImageIds.value
         _selectedImageIds.value = if (id in cur) cur - id else cur + id
+    }
+
+    fun toggleSelectAllAlbumImages() {
+        val allIds = _albumImages.value.map { it.id }.toSet()
+        _selectedImageIds.value = if (_selectedImageIds.value.size == allIds.size) emptySet() else allIds
+    }
+
+    fun enqueueSelectedAlbumPhotosForTranscription(onQueued: () -> Unit) {
+        val chosen = _albumImages.value.filter { it.id in _selectedImageIds.value }
+        if (chosen.isEmpty()) return
+        viewModelScope.launch {
+            _showAlbumImport.value = false
+            _status.value = "Queuing ${chosen.size} photo(s) for auto-transcription…"
+            val savedPairs = mutableListOf<Pair<String, String>>()
+            for (img in chosen) {
+                val rel = media.readItem(img) { stream ->
+                    val ext = img.name.substringAfterLast('.', "jpg")
+                    repository.copyPhotoStream(stream, ext)
+                }
+                if (rel != null) savedPairs += rel to img.name
+            }
+            if (savedPairs.isNotEmpty()) {
+                PhotoTranscriptionQueue.enqueuePhotos(repository, savedPairs)
+                _status.value = "Queued ${savedPairs.size} page(s) — auto-transcribing!"
+                onQueued()
+            } else {
+                _status.value = "Import failed."
+            }
+        }
     }
 
     fun importSelectedAlbumPhotos(onCreated: (Long) -> Unit) {
@@ -194,6 +249,9 @@ class ImportExportScreen(
         val showAlbum by viewModel.showAlbumImport.collectAsState()
         val albumImages by viewModel.albumImages.collectAsState()
         val selectedIds by viewModel.selectedImageIds.collectAsState()
+        val hasTranscriptionKey by viewModel.hasTranscriptionKey.collectAsState()
+        val pendingTranscriptions by viewModel.pendingTranscriptions.collectAsState()
+        val isQueueProcessing by viewModel.isQueueProcessing.collectAsState()
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -232,6 +290,41 @@ class ImportExportScreen(
                                 variant = LightTextVariant.Detail,
                                 modifier = Modifier.padding(end = sidePad, bottom = 10.dp),
                             )
+                        }
+
+                        if (pendingTranscriptions.isNotEmpty()) {
+                            val ready = pendingTranscriptions.count { it.status == PendingTranscriptionStatus.READY }
+                            val total = pendingTranscriptions.size
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = sidePad, bottom = 12.dp)
+                                    .background(content, RoundedCornerShape(6.dp))
+                                    .lightClickable {
+                                        viewModel.stopServer()
+                                        navigateTo(screenFactory = { act -> TranscriptionReviewScreen(act) })
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = if (isQueueProcessing) {
+                                        "Transcribing… $ready/$total ready"
+                                    } else {
+                                        "$total transcription${if (total == 1) "" else "s"} to review"
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = bg,
+                                )
+                                Text(
+                                    text = "Review →",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = bg,
+                                )
+                            }
                         }
 
                         LightText(
@@ -366,13 +459,28 @@ class ImportExportScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 LightText(text = "Select Photos (${selectedIds.size})", variant = LightTextVariant.Subheading)
-                                Box(
-                                    modifier = Modifier
-                                        .border(1.dp, content.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-                                        .lightClickable { viewModel.closeAlbumConsolidation() }
-                                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                                ) {
-                                    LightText(text = "Cancel", variant = LightTextVariant.Detail)
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (albumImages.isNotEmpty()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                                                .lightClickable { viewModel.toggleSelectAllAlbumImages() }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        ) {
+                                            LightText(
+                                                text = if (selectedIds.size == albumImages.size) "Clear" else "All",
+                                                variant = LightTextVariant.Detail,
+                                            )
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .border(1.dp, content.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+                                            .lightClickable { viewModel.closeAlbumConsolidation() }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                                    ) {
+                                        LightText(text = "Cancel", variant = LightTextVariant.Detail)
+                                    }
                                 }
                             }
                             Spacer(modifier = Modifier.height(8.dp))
@@ -403,27 +511,81 @@ class ImportExportScreen(
                                     }
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(if (selectedIds.isNotEmpty()) content else bg, RoundedCornerShape(6.dp))
-                                        .border(1.dp, content.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
-                                        .lightClickable {
-                                            viewModel.importSelectedAlbumPhotos { newId ->
-                                                navigateTo(screenFactory = { act ->
-                                                    EntryEditorScreen(act, entryId = newId)
-                                                })
-                                            }
+                                if (hasTranscriptionKey) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1.4f)
+                                                .background(if (selectedIds.isNotEmpty()) content else bg, RoundedCornerShape(6.dp))
+                                                .border(1.dp, content.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                                                .lightClickable {
+                                                    if (selectedIds.isNotEmpty()) {
+                                                        viewModel.enqueueSelectedAlbumPhotosForTranscription {
+                                                            navigateTo(screenFactory = { act ->
+                                                                TranscriptionReviewScreen(act)
+                                                            })
+                                                        }
+                                                    }
+                                                }
+                                                .padding(vertical = 11.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = "Auto-Transcribe (${selectedIds.size})",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (selectedIds.isNotEmpty()) bg else content,
+                                            )
                                         }
-                                        .padding(vertical = 11.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = "Create Entry (${selectedIds.size})",
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (selectedIds.isNotEmpty()) bg else content,
-                                    )
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(0.9f)
+                                                .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                                                .lightClickable {
+                                                    if (selectedIds.isNotEmpty()) {
+                                                        viewModel.importSelectedAlbumPhotos { newId ->
+                                                            navigateTo(screenFactory = { act ->
+                                                                EntryEditorScreen(act, entryId = newId)
+                                                            })
+                                                        }
+                                                    }
+                                                }
+                                                .padding(vertical = 11.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = "Photos Only",
+                                                fontSize = 12.sp,
+                                                color = content,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(if (selectedIds.isNotEmpty()) content else bg, RoundedCornerShape(6.dp))
+                                            .border(1.dp, content.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                                            .lightClickable {
+                                                viewModel.importSelectedAlbumPhotos { newId ->
+                                                    navigateTo(screenFactory = { act ->
+                                                        EntryEditorScreen(act, entryId = newId)
+                                                    })
+                                                }
+                                            }
+                                            .padding(vertical = 11.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "Create Entry (${selectedIds.size})",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (selectedIds.isNotEmpty()) bg else content,
+                                        )
+                                    }
                                 }
                             }
                         }

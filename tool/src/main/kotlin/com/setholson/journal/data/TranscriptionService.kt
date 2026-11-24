@@ -30,6 +30,17 @@ sealed interface TranscriptionResult {
     data class Error(val message: String, val missingKey: Boolean = false) : TranscriptionResult
 }
 
+data class StructuredPhotoTranscription(
+    val dateIso: String?,
+    val title: String,
+    val body: String,
+)
+
+sealed interface StructuredPhotoTranscriptionResult {
+    data class Success(val payload: StructuredPhotoTranscription) : StructuredPhotoTranscriptionResult
+    data class Error(val message: String, val missingKey: Boolean = false) : StructuredPhotoTranscriptionResult
+}
+
 /**
  * Transcribes voice memos (audio -> text) and physical journal photos (handwriting/print -> text)
  * directly from the Light Phone using the user's own Gemini or OpenAI API key.
@@ -44,13 +55,21 @@ object TranscriptionService {
     private const val TEST_READ_TIMEOUT_MS = 20_000
     private const val OPENAI_READ_TIMEOUT_MS = 90_000
     private const val MAX_AUDIO_BYTES = 18 * 1024 * 1024 // 18 MB safe inline limit
-    private const val MAX_IMAGE_EDGE = 1280
+    private const val MAX_IMAGE_EDGE = 1440
 
     private const val AUDIO_PROMPT =
         "Transcribe this voice memo accurately into clean, readable journal prose with proper punctuation and paragraph breaks. Return only the transcribed text with no preamble or commentary."
 
     private const val IMAGE_PROMPT =
         "Transcribe all handwritten or printed journal text visible in this image accurately, preserving paragraphs and line breaks where natural. Return only the transcribed text with no preamble or commentary."
+
+    private const val STRUCTURED_IMAGE_PROMPT =
+        "You are transcribing a photographed physical journal page. Carefully look for any handwritten or printed date on the page (header, margin, corner, or first line).\n" +
+            "Return your response in this exact format with no extra commentary or markdown fences:\n" +
+            "DATE: YYYY-MM-DD (or UNKNOWN if no date is visible)\n" +
+            "TITLE: Short 2-6 word title for this entry (or BLANK if none fits)\n" +
+            "TEXT:\n" +
+            "<exact transcription of the journal entry preserving natural paragraphs>"
 
     // Fast, low-latency model priority lists:
     // - gemini-3.5-transcribe: dedicated speech-to-text (zero thinking overhead)
@@ -119,6 +138,7 @@ object TranscriptionService {
     suspend fun transcribeImage(
         file: File,
         settings: JournalSettings,
+        prompt: String = IMAGE_PROMPT,
     ): TranscriptionResult = withContext(Dispatchers.IO) {
         val key = settings.transcriptionApiKey.trim()
         if (key.isEmpty()) {
@@ -137,12 +157,171 @@ object TranscriptionService {
         val provider = TranscriptionProvider.fromId(settings.transcriptionProvider)
         runCatching {
             when (provider) {
-                TranscriptionProvider.GEMINI -> transcribeImageGemini(jpegBytes, key)
-                TranscriptionProvider.OPENAI -> transcribeImageOpenAi(jpegBytes, key)
+                TranscriptionProvider.GEMINI -> transcribeImageGemini(jpegBytes, key, prompt)
+                TranscriptionProvider.OPENAI -> transcribeImageOpenAi(jpegBytes, key, prompt)
             }
         }.getOrElse { err ->
             TranscriptionResult.Error(friendlyNetworkError(err))
         }
+    }
+
+    /**
+     * Transcribes a physical journal photo and extracts any handwritten/printed date and a
+     * concise title alongside the full body text for the side-by-side Review Queue.
+     */
+    suspend fun transcribeJournalPhotoWithDate(
+        file: File,
+        originalFileName: String,
+        settings: JournalSettings,
+    ): StructuredPhotoTranscriptionResult {
+        return when (val res = transcribeImage(file, settings, prompt = STRUCTURED_IMAGE_PROMPT)) {
+            is TranscriptionResult.Success -> {
+                val parsed = parseStructuredPhotoResponse(res.text, originalFileName)
+                StructuredPhotoTranscriptionResult.Success(parsed)
+            }
+            is TranscriptionResult.Error -> {
+                StructuredPhotoTranscriptionResult.Error(res.message, res.missingKey)
+            }
+        }
+    }
+
+    internal fun parseStructuredPhotoResponse(
+        rawResponse: String,
+        originalFileName: String = "",
+    ): StructuredPhotoTranscription {
+        val cleaned = rawResponse
+            .trim()
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+
+        var dateIso: String? = null
+        var title = ""
+        val bodyLines = mutableListOf<String>()
+        var inTextSection = false
+        var sawStructuredHeader = false
+
+        for (line in cleaned.lines()) {
+            val trimmed = line.trim()
+            if (!inTextSection) {
+                when {
+                    trimmed.startsWith("DATE:", ignoreCase = true) -> {
+                        sawStructuredHeader = true
+                        val valPart = trimmed.substringAfter(':').trim()
+                        if (!valPart.equals("UNKNOWN", ignoreCase = true) && !valPart.equals("NONE", ignoreCase = true)) {
+                            dateIso = extractDateIsoFromText(valPart)
+                        }
+                    }
+                    trimmed.startsWith("TITLE:", ignoreCase = true) -> {
+                        sawStructuredHeader = true
+                        val valPart = trimmed.substringAfter(':').trim()
+                        if (!valPart.equals("BLANK", ignoreCase = true) && !valPart.equals("NONE", ignoreCase = true)) {
+                            title = valPart.trim('"', '\'', ' ')
+                        }
+                    }
+                    trimmed.startsWith("TEXT:", ignoreCase = true) -> {
+                        sawStructuredHeader = true
+                        inTextSection = true
+                        val inline = trimmed.substringAfter(':').trim()
+                        if (inline.isNotEmpty()) bodyLines += inline
+                    }
+                    sawStructuredHeader && trimmed.isEmpty() -> {
+                        // Skip blank separator lines between headers and TEXT:
+                    }
+                    else -> {
+                        inTextSection = true
+                        bodyLines += line
+                    }
+                }
+            } else {
+                bodyLines += line
+            }
+        }
+
+        val body = bodyLines.joinToString("\n").trim()
+        val finalDate = dateIso
+            ?: extractDateIsoFromText(body.lines().take(3).joinToString(" "))
+            ?: extractDateIsoFromText(originalFileName)
+
+        return StructuredPhotoTranscription(
+            dateIso = finalDate,
+            title = title,
+            body = body.ifBlank { cleaned },
+        )
+    }
+
+    /**
+     * Parses common handwritten / filename date formats into normalized `YYYY-MM-DD`:
+     * - `2024-10-14` / `2024/10/14`
+     * - `October 14, 2024` / `Oct 14 2024` / `Oct. 14, 24` / `14 Oct 2024`
+     * - `10/14/2024` / `10-14-24`
+     */
+    internal fun extractDateIsoFromText(raw: String): String? {
+        if (raw.isBlank()) return null
+
+        // 1. ISO YYYY-MM-DD or YYYY/MM/DD (also matches filenames like 2025-02-19_notebook.jpg)
+        Regex("""(?<!\d)((?:19|20)\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)""").find(raw)?.let { m ->
+            val y = m.groupValues[1].toIntOrNull() ?: return@let
+            val mo = m.groupValues[2].toIntOrNull() ?: return@let
+            val d = m.groupValues[3].toIntOrNull() ?: return@let
+            formatValidIso(y, mo, d)?.let { return it }
+        }
+
+        val monthMap = mapOf(
+            "jan" to 1, "january" to 1,
+            "feb" to 2, "february" to 2,
+            "mar" to 3, "march" to 3,
+            "apr" to 4, "april" to 4,
+            "may" to 5,
+            "jun" to 6, "june" to 6,
+            "jul" to 7, "july" to 7,
+            "aug" to 8, "august" to 8,
+            "sep" to 9, "sept" to 9, "september" to 9,
+            "oct" to 10, "october" to 10,
+            "nov" to 11, "november" to 11,
+            "dec" to 12, "december" to 12,
+        )
+        val monthPattern = monthMap.keys.sortedByDescending { it.length }.joinToString("|")
+
+        // 2. Month D, YYYY (or Month D, YY)
+        Regex("""(?<![A-Za-z])($monthPattern)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+((?:19|20)?\d{2})(?!\d)""", RegexOption.IGNORE_CASE)
+            .find(raw)?.let { m ->
+                val mo = monthMap[m.groupValues[1].lowercase(Locale.US)] ?: return@let
+                val d = m.groupValues[2].toIntOrNull() ?: return@let
+                val y = normalizeYear(m.groupValues[3].toIntOrNull() ?: return@let)
+                formatValidIso(y, mo, d)?.let { return it }
+            }
+
+        // 3. D Month YYYY
+        Regex("""(?<!\d)(\d{1,2})(?:st|nd|rd|th)?\s+($monthPattern)\.?,?\s+((?:19|20)?\d{2})(?!\d)""", RegexOption.IGNORE_CASE)
+            .find(raw)?.let { m ->
+                val d = m.groupValues[1].toIntOrNull() ?: return@let
+                val mo = monthMap[m.groupValues[2].lowercase(Locale.US)] ?: return@let
+                val y = normalizeYear(m.groupValues[3].toIntOrNull() ?: return@let)
+                formatValidIso(y, mo, d)?.let { return it }
+            }
+
+        // 4. US M/D/YYYY or M/D/YY
+        Regex("""(?<!\d)(\d{1,2})[-/.](\d{1,2})[-/.]((?:19|20)?\d{2})(?!\d)""").find(raw)?.let { m ->
+            val mo = m.groupValues[1].toIntOrNull() ?: return@let
+            val d = m.groupValues[2].toIntOrNull() ?: return@let
+            val y = normalizeYear(m.groupValues[3].toIntOrNull() ?: return@let)
+            formatValidIso(y, mo, d)?.let { return it }
+        }
+
+        return null
+    }
+
+    private fun normalizeYear(rawYear: Int): Int = when {
+        rawYear in 1900..2099 -> rawYear
+        rawYear in 0..49 -> 2000 + rawYear
+        rawYear in 50..99 -> 1900 + rawYear
+        else -> rawYear
+    }
+
+    private fun formatValidIso(year: Int, month: Int, day: Int): String? {
+        if (year !in 1900..2099 || month !in 1..12 || day !in 1..31) return null
+        return String.format(Locale.US, "%04d-%02d-%02d", year, month, day)
     }
 
     suspend fun testConnection(
@@ -220,10 +399,14 @@ object TranscriptionService {
         )
     }
 
-    private fun transcribeImageGemini(jpegBytes: ByteArray, apiKey: String): TranscriptionResult {
+    private fun transcribeImageGemini(
+        jpegBytes: ByteArray,
+        apiKey: String,
+        prompt: String = IMAGE_PROMPT,
+    ): TranscriptionResult {
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val parts = JSONArray()
-            .put(JSONObject().put("text", IMAGE_PROMPT))
+            .put(JSONObject().put("text", prompt))
             .put(
                 JSONObject().put(
                     "inline_data",
@@ -525,10 +708,14 @@ object TranscriptionService {
         }
     }
 
-    private fun transcribeImageOpenAi(jpegBytes: ByteArray, apiKey: String): TranscriptionResult {
+    private fun transcribeImageOpenAi(
+        jpegBytes: ByteArray,
+        apiKey: String,
+        prompt: String = IMAGE_PROMPT,
+    ): TranscriptionResult {
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val contentArr = JSONArray()
-            .put(JSONObject().put("type", "text").put("text", IMAGE_PROMPT))
+            .put(JSONObject().put("type", "text").put("text", prompt))
             .put(
                 JSONObject()
                     .put("type", "image_url")

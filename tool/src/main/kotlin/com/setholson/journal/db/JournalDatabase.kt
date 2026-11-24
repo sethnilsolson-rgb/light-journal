@@ -63,6 +63,23 @@ data class JournalSettingEntity(
     val value: String,
 )
 
+@Entity(
+    tableName = "pending_transcriptions",
+    indices = [Index(value = ["createdAtEpochMs"])],
+)
+data class PendingTranscriptionEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0L,
+    val photoFileName: String,
+    val originalFileName: String = "",
+    val status: String = "QUEUED",
+    val detectedDateIso: String = "",
+    val title: String = "",
+    val transcribedText: String = "",
+    val errorMessage: String = "",
+    val createdAtEpochMs: Long,
+)
+
 @Dao
 interface JournalDao {
     @Query("SELECT * FROM journal_entries ORDER BY createdAtEpochMs DESC")
@@ -117,6 +134,18 @@ interface JournalDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putSetting(setting: JournalSettingEntity)
+
+    @Query("SELECT * FROM pending_transcriptions ORDER BY createdAtEpochMs ASC, id ASC")
+    suspend fun getAllPendingTranscriptions(): List<PendingTranscriptionEntity>
+
+    @Query("SELECT * FROM pending_transcriptions WHERE id = :id LIMIT 1")
+    suspend fun getPendingTranscriptionById(id: Long): PendingTranscriptionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPendingTranscription(entity: PendingTranscriptionEntity): Long
+
+    @Query("DELETE FROM pending_transcriptions WHERE id = :id")
+    suspend fun deletePendingTranscription(id: Long)
 }
 
 @Database(
@@ -124,8 +153,9 @@ interface JournalDao {
         JournalEntryEntity::class,
         WellnessSessionEntity::class,
         JournalSettingEntity::class,
+        PendingTranscriptionEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class JournalDatabase : RoomDatabase() {
@@ -135,6 +165,29 @@ abstract class JournalDatabase : RoomDatabase() {
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE journal_entries ADD COLUMN audioPathsJson TEXT NOT NULL DEFAULT '[]'")
+            }
+        }
+
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS pending_transcriptions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        photoFileName TEXT NOT NULL,
+                        originalFileName TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        detectedDateIso TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        transcribedText TEXT NOT NULL,
+                        errorMessage TEXT NOT NULL,
+                        createdAtEpochMs INTEGER NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_pending_transcriptions_createdAtEpochMs ON pending_transcriptions (createdAtEpochMs)",
+                )
             }
         }
     }

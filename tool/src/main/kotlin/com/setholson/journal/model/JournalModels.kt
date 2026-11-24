@@ -53,6 +53,7 @@ data class JournalSettings(
     val lastMeditationReminderDate: String = "",
     val meditationChimeSound: Boolean = true,
     val meditationVibrate: Boolean = true,
+    val meditationStartTone: Boolean = true,
     val lastReminderBannerTitle: String = "",
     val lastReminderBannerBody: String = "",
     val lastReminderBannerKind: String = "",
@@ -61,6 +62,25 @@ data class JournalSettings(
     val customBreathPattern: String = "BOX",
     val customBreathCycles: Int = 3,
     val customMeditationMinutes: Int = 5,
+)
+
+enum class PendingTranscriptionStatus {
+    QUEUED,
+    TRANSCRIBING,
+    READY,
+    FAILED,
+}
+
+data class PendingTranscription(
+    val id: Long = 0L,
+    val photoFileName: String,
+    val originalFileName: String = "",
+    val status: PendingTranscriptionStatus = PendingTranscriptionStatus.QUEUED,
+    val detectedDateIso: String = "",
+    val title: String = "",
+    val transcribedText: String = "",
+    val errorMessage: String = "",
+    val createdAtEpochMs: Long = System.currentTimeMillis(),
 )
 
 data class JournalEntry(

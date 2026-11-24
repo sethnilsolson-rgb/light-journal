@@ -1,13 +1,15 @@
 package com.setholson.journal.ui
 
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import kotlin.math.abs
 
 /**
  * Triggers [onBack] when the user deliberately swipes right starting from the left edge.
- * Defaults to strict left-edge detection ([sideOnly] = true) so vertical scrolling
- * across long text or lists never accidentally dismisses the screen.
+ * Observes [PointerEventPass.Initial] so child click/tap/zoom handlers never starve left-edge back.
  */
 fun Modifier.swipeToBack(
     sideOnly: Boolean = true,
@@ -15,26 +17,41 @@ fun Modifier.swipeToBack(
     swipeDistanceThresholdPx: Float = 110f,
     onBack: () -> Unit,
 ): Modifier = pointerInput(sideOnly, edgeThresholdPx, swipeDistanceThresholdPx) {
-    var startX = 0f
-    var dragAccum = 0f
+    val touchSlop = viewConfiguration.touchSlop
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        if (sideOnly && down.position.x > edgeThresholdPx) return@awaitEachGesture
 
-    detectHorizontalDragGestures(
-        onDragStart = { offset ->
-            startX = offset.x
-            dragAccum = 0f
-        },
-        onDragEnd = {
-            val validStart = !sideOnly || startX <= edgeThresholdPx
-            if (validStart && dragAccum >= swipeDistanceThresholdPx) {
-                onBack()
+        val startPos = down.position
+        var totalDx = 0f
+        var lockedHorizontal = false
+
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+            if (!change.pressed) {
+                if (lockedHorizontal && totalDx >= swipeDistanceThresholdPx) {
+                    onBack()
+                }
+                break
             }
-            dragAccum = 0f
-        },
-        onDragCancel = {
-            dragAccum = 0f
-        },
-        onHorizontalDrag = { _, dragAmount ->
-            dragAccum += dragAmount
-        },
-    )
+            if (event.changes.count { it.pressed } > 1) break
+
+            val dx = change.position.x - startPos.x
+            val dy = change.position.y - startPos.y
+            totalDx = dx
+
+            if (!lockedHorizontal) {
+                if (abs(dy) > touchSlop && abs(dy) >= abs(dx)) {
+                    break
+                }
+                if (dx > touchSlop && dx > abs(dy) * 1.25f) {
+                    lockedHorizontal = true
+                    change.consume()
+                }
+            } else {
+                change.consume()
+            }
+        }
+    }
 }

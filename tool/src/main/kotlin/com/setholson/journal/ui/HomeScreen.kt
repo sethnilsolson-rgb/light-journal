@@ -30,11 +30,14 @@ import com.setholson.journal.data.JournalPrompts
 import com.setholson.journal.data.JournalReminderScheduler
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.MeditationTimerController
+import com.setholson.journal.data.PhotoTranscriptionQueue
 import com.setholson.journal.data.ReminderAlarmController
 import com.setholson.journal.model.JournalEntry
 import com.setholson.journal.model.JournalMood
 import com.setholson.journal.model.JournalSettings
 import com.setholson.journal.model.JournalStats
+import com.setholson.journal.model.PendingTranscription
+import com.setholson.journal.model.PendingTranscriptionStatus
 import com.thelightphone.sdk.InitialScreen
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
@@ -83,6 +86,8 @@ class HomeViewModel(
 
     val meditationRunning: StateFlow<Boolean> = MeditationTimerController.isRunning
     val meditationRemainingSec: StateFlow<Int> = MeditationTimerController.remainingSeconds
+    val pendingTranscriptions: StateFlow<List<PendingTranscription>> = PhotoTranscriptionQueue.items
+    val transcribingQueueActive: StateFlow<Boolean> = PhotoTranscriptionQueue.isProcessing
 
     private var appliedDefaultOledDark = false
 
@@ -102,7 +107,15 @@ class HomeViewModel(
             LightThemeController.setDarkTheme()
         }
         ReminderAlarmController.stopAlarm()
+        PhotoTranscriptionQueue.ensureLoaded(repository)
         refresh()
+    }
+
+    fun confirmAllReadyTranscriptions() {
+        viewModelScope.launch {
+            PhotoTranscriptionQueue.confirmAllReady(repository)
+            refresh()
+        }
     }
 
     fun refresh() {
@@ -158,6 +171,8 @@ class HomeScreen(
         val settings by viewModel.settings.collectAsState()
         val medRunning by viewModel.meditationRunning.collectAsState()
         val medRemainingSec by viewModel.meditationRemainingSec.collectAsState()
+        val pendingTranscriptions by viewModel.pendingTranscriptions.collectAsState()
+        val transcribingQueueActive by viewModel.transcribingQueueActive.collectAsState()
 
         val currentYear = Calendar.getInstance().get(Calendar.YEAR)
 
@@ -255,6 +270,67 @@ class HomeScreen(
                                 },
                                 modifier = Modifier.weight(1f),
                             )
+                        }
+
+                        if (pendingTranscriptions.isNotEmpty()) {
+                            val totalPending = pendingTranscriptions.size
+                            val readyCount = pendingTranscriptions.count { it.status == PendingTranscriptionStatus.READY }
+                            val failedCount = pendingTranscriptions.count { it.status == PendingTranscriptionStatus.FAILED }
+                            val bannerHeadline = when {
+                                transcribingQueueActive -> "Transcribing… $readyCount/$totalPending ready"
+                                readyCount == totalPending -> "$readyCount transcription${if (readyCount == 1) "" else "s"} to review"
+                                failedCount > 0 && readyCount == 0 -> "$failedCount transcription${if (failedCount == 1) "" else "s"} need retry"
+                                else -> "$totalPending transcription${if (totalPending == 1) "" else "s"} ($readyCount ready)"
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = sidePad)
+                                    .border(1.5.dp, content.copy(alpha = 0.85f), RoundedCornerShape(6.dp))
+                                    .lightClickable {
+                                        navigateTo(screenFactory = { act -> TranscriptionReviewScreen(act) })
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = bannerHeadline,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = content,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = "Review →",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = content,
+                                    )
+                                }
+                                if (readyCount > 1) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .background(content, RoundedCornerShape(4.dp))
+                                                .lightClickable { viewModel.confirmAllReadyTranscriptions() }
+                                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                                        ) {
+                                            Text(
+                                                text = "Confirm All ($readyCount)",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = bg,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         if (medRunning) {

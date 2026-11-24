@@ -402,4 +402,97 @@ class JournalTest {
             ),
         )
     }
+
+    @Test
+    fun continuousCueTrackAndCountdownQueue_collapsesBreathingIntoSingleWav() {
+        val tempDir = Files.createTempDirectory("wellness_continuous_test").toFile()
+        try {
+            val plan = com.setholson.journal.data.MeditationTimerController.buildSessionPlan(
+                breathPattern = com.setholson.journal.model.BreathingPattern.BOX,
+                breathCycles = 2,
+                meditationMinutes = 2,
+                includeCountdown = true,
+            )
+            // 3 countdown + 8 breath + 2 med = 13 segments
+            assertEquals(13, plan.size)
+            assertEquals("Starting in 3", plan[0].phaseLabel)
+            assertEquals("COUNTDOWN_3", plan[0].breathCue)
+            assertEquals("Starting in 1", plan[2].phaseLabel)
+            assertEquals("Inhale · 1/2", plan[3].phaseLabel)
+
+            val timeline = com.setholson.journal.data.MeditationTimerController.buildTimeline(plan)
+            assertEquals(3 + 32 + 120, timeline.last().endSec)
+
+            val queue = com.setholson.journal.data.MeditationTimerController.materializeAudioQueue(
+                filesDir = tempDir,
+                timeline = timeline,
+                metadataTitle = "Box ×2 → 2m",
+                playChimeSound = true,
+                playIntroTones = true,
+            )
+            // 1 continuous intro+breathing+transition WAV + 2 silent chunks (60s + 58s) + 1 chime = 4 items total!
+            assertEquals(4, queue.size)
+
+            // Verify continuous cue WAV is valid PCM 16-bit with real audio energy
+            val cueWav = com.setholson.journal.data.WellnessAudioSynth.writeContinuousCueTrackWav(
+                filesDir = tempDir,
+                durationSec = 10,
+                cues = listOf(
+                    com.setholson.journal.data.AudioCueMarker(0, "COUNTDOWN_3"),
+                    com.setholson.journal.data.AudioCueMarker(1, "COUNTDOWN_2"),
+                    com.setholson.journal.data.AudioCueMarker(2, "COUNTDOWN_1"),
+                    com.setholson.journal.data.AudioCueMarker(3, "Inhale"),
+                ),
+                playTones = true,
+                fileName = "test_cue.wav",
+            )
+            assertTrue(cueWav.exists())
+            assertEquals(44L + 10L * 11_025L * 2L, cueWav.length())
+            val bytes = cueWav.readBytes()
+            assertEquals("RIFF", String(bytes, 0, 4, Charsets.US_ASCII))
+            assertTrue((44 until 4000).any { bytes[it] != 0.toByte() })
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun structuredPhotoTranscription_extractsHandwrittenDateTitleAndBody() {
+        val structured = com.setholson.journal.data.TranscriptionService.parseStructuredPhotoResponse(
+            """
+            DATE: 2024-10-14
+            TITLE: Autumn Canyon Walk
+            TEXT:
+            Walked up the canyon before sunrise today.
+
+            Felt deeply grateful for the quiet air.
+            """.trimIndent(),
+            originalFileName = "IMG_4021.JPG",
+        )
+        assertEquals("2024-10-14", structured.dateIso)
+        assertEquals("Autumn Canyon Walk", structured.title)
+        assertEquals("Walked up the canyon before sunrise today.\n\nFelt deeply grateful for the quiet air.", structured.body)
+
+        // Fallback when model outputs plain handwritten journal page with natural date on line 1
+        val plain = com.setholson.journal.data.TranscriptionService.parseStructuredPhotoResponse(
+            "October 7, 2023\nSpent the afternoon reading on the porch.",
+            originalFileName = "IMG_1001.JPG",
+        )
+        assertEquals("2023-10-07", plain.dateIso)
+        assertTrue(plain.body.contains("reading on the porch"))
+
+        // Filename fallback when no date is written on page
+        val fromFilename = com.setholson.journal.data.TranscriptionService.parseStructuredPhotoResponse(
+            "DATE: UNKNOWN\nTITLE: Quick Note\nTEXT:\nRemember to call Mom.",
+            originalFileName = "2025-02-19_notebook.jpg",
+        )
+        assertEquals("2025-02-19", fromFilename.dateIso)
+        assertEquals("Quick Note", fromFilename.title)
+        assertEquals("Remember to call Mom.", fromFilename.body)
+
+        // Various natural date formats
+        assertEquals("2024-03-05", com.setholson.journal.data.TranscriptionService.extractDateIsoFromText("Mar 5, 24"))
+        assertEquals("2022-11-28", com.setholson.journal.data.TranscriptionService.extractDateIsoFromText("11/28/2022"))
+        assertEquals("2021-07-04", com.setholson.journal.data.TranscriptionService.extractDateIsoFromText("4 July 2021"))
+    }
 }

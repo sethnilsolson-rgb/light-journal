@@ -71,7 +71,7 @@ private const val INPUT_UNDERLINE_THICKNESS_PX = 3f
  * preserving LightOS's native typeface, weights, and line spacing so composers look 100% stock.
  */
 @Composable
-private fun lightScaledTextStyle(base: TextStyle, color: Color): TextStyle = base.copy(
+internal fun lightScaledTextStyle(base: TextStyle, color: Color): TextStyle = base.copy(
     color = color,
     fontSize = base.fontSize.value.designVerticalPxToSp(),
     lineHeight = if (base.lineHeight == TextUnit.Unspecified) {
@@ -179,7 +179,7 @@ private fun deleteWordCount(value: CharSequence): Int {
 }
 
 @Composable
-private fun rememberJournalKeyboardViewModel(
+internal fun rememberJournalKeyboardViewModel(
     state: TextFieldState,
     singleLine: Boolean,
     initialCaps: Boolean,

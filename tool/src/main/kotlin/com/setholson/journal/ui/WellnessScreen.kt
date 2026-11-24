@@ -104,19 +104,24 @@ class WellnessViewModel(
 
     private var breathJob: Job? = null
 
+    private val countdownWaveform = LightVibrationWaveform(
+        durations = listOf(110.milliseconds),
+        amplitudes = vibrationAmplitudesOf(195),
+    )
+
     private val inhaleWaveform = LightVibrationWaveform(
-        durations = listOf(85.milliseconds, 60.milliseconds, 115.milliseconds),
-        amplitudes = vibrationAmplitudesOf(180, 0, 225),
+        durations = listOf(115.milliseconds, 70.milliseconds, 145.milliseconds),
+        amplitudes = vibrationAmplitudesOf(195, 0, 240),
     )
 
     private val exhaleWaveform = LightVibrationWaveform(
-        durations = listOf(150.milliseconds),
-        amplitudes = vibrationAmplitudesOf(185),
+        durations = listOf(210.milliseconds),
+        amplitudes = vibrationAmplitudesOf(205),
     )
 
     private val holdWaveform = LightVibrationWaveform(
-        durations = listOf(65.milliseconds),
-        amplitudes = vibrationAmplitudesOf(160),
+        durations = listOf(120.milliseconds),
+        amplitudes = vibrationAmplitudesOf(190),
     )
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
@@ -165,6 +170,10 @@ class WellnessViewModel(
 
     fun toggleMeditationChime() {
         updateSettings { it.copy(meditationChimeSound = !it.meditationChimeSound) }
+    }
+
+    fun toggleMeditationStartTone() {
+        updateSettings { it.copy(meditationStartTone = !it.meditationStartTone) }
     }
 
     fun toggleMeditationVibrate() {
@@ -227,6 +236,15 @@ class WellnessViewModel(
         breathJob?.cancel()
         breathJob = viewModelScope.launch {
             val pat = _pattern.value
+            // 3-2-1 haptic countdown so the user can settle in before the first inhale
+            for (c in 3 downTo 1) {
+                _breathPhase.value = "Get Ready"
+                _breathCountdown.value = c
+                if (_settings.value.meditationVibrate) {
+                    runCatching { sealedActivity.vibrator.vibrate(countdownWaveform, LightVibrationUsage.Alarm) }
+                }
+                delay(1000L)
+            }
             val phases = buildList {
                 add("Inhale" to pat.inhaleSec)
                 if (pat.holdAfterInhaleSec > 0) add("Hold" to pat.holdAfterInhaleSec)
@@ -237,7 +255,9 @@ class WellnessViewModel(
             while (isActive) {
                 for ((label, seconds) in phases) {
                     _breathPhase.value = label
-                    pulseBreathPhase(label)
+                    if (_settings.value.meditationVibrate) {
+                        pulseBreathPhase(label)
+                    }
                     for (s in seconds downTo 1) {
                         _breathCountdown.value = s
                         delay(1000L)
@@ -553,12 +573,18 @@ class WellnessScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(end = sidePad),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     AlertToggleChip(
                                         label = "Chime",
                                         enabled = settings.meditationChimeSound,
                                         onClick = { viewModel.toggleMeditationChime() },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    AlertToggleChip(
+                                        label = "Tones",
+                                        enabled = settings.meditationStartTone,
+                                        onClick = { viewModel.toggleMeditationStartTone() },
                                         modifier = Modifier.weight(1f),
                                     )
                                     AlertToggleChip(

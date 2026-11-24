@@ -119,7 +119,8 @@ class WifiJournalServer(
             when {
                 method == "GET" && (path == "/" || path == "/index.html") -> {
                     val settings = repository.getSettings()
-                    val statusLine = if (TranscriptionService.isConfigured(settings)) {
+                    val hasKey = TranscriptionService.isConfigured(settings)
+                    val statusLine = if (hasKey) {
                         "Configured (${TranscriptionProvider.fromId(settings.transcriptionProvider).label}: ${TranscriptionService.maskApiKey(settings.transcriptionApiKey)})"
                     } else {
                         "Not configured"
@@ -127,6 +128,7 @@ class WifiJournalServer(
                     val html = PAGE_HTML
                         .replace("__TRANSCRIPTION_STATUS__", statusLine)
                         .replace("__SELECTED_PROVIDER__", TranscriptionProvider.fromId(settings.transcriptionProvider).id)
+                        .replace("__AUTO_TRANSCRIBE_CHECKED__", if (hasKey) "checked" else "")
                     sendResponse(output, 200, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
                 }
                 method == "GET" && path == "/export/json" -> {
@@ -258,18 +260,36 @@ class WifiJournalServer(
         val dateIso = mpParts.firstOrNull { it.fieldName == "date" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
         val location = mpParts.firstOrNull { it.fieldName == "location" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
         val notes = mpParts.firstOrNull { it.fieldName == "notes" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val autoTranscribe = mpParts.firstOrNull { it.fieldName == "autoTranscribe" }?.bytes?.toString(Charsets.UTF_8)
+            ?.trim()?.equals("true", ignoreCase = true) == true
 
-        val savedFiles = mutableListOf<String>()
+        val savedPairs = mutableListOf<Pair<String, String>>()
         mpParts.filter { !it.fileName.isNullOrBlank() && it.bytes.isNotEmpty() }.forEach { part ->
-            val ext = part.fileName!!.substringAfterLast('.', "jpg")
-            savedFiles += repository.savePhotoBytes(part.bytes, ext)
+            val origName = part.fileName!!
+            val ext = origName.substringAfterLast('.', "jpg")
+            savedPairs += repository.savePhotoBytes(part.bytes, ext) to origName
         }
 
-        if (savedFiles.isEmpty()) {
+        if (savedPairs.isEmpty()) {
             sendResponse(output, 400, "text/plain; charset=utf-8", "Select at least one image.".toByteArray())
             return
         }
 
+        if (autoTranscribe) {
+            val queued = PhotoTranscriptionQueue.enqueuePhotos(repository, savedPairs)
+            val report = ImportReport(
+                entriesImported = 0,
+                photosImported = queued,
+                skippedDuplicates = 0,
+                sourceLabel = "Auto-Transcribe Queue",
+            )
+            onImportComplete(report)
+            val msg = "Queued $queued page(s) for auto-transcription & date detection. Open Review on your Light Phone."
+            sendResponse(output, 200, "text/plain; charset=utf-8", msg.toByteArray(Charsets.UTF_8))
+            return
+        }
+
+        val savedFiles = savedPairs.map { it.first }
         repository.createPhysicalJournalEntry(
             title = title,
             notes = notes,
@@ -564,18 +584,25 @@ class WifiJournalServer(
   </div>
 
   <div class="card">
-    <h2>3. Consolidate Physical Journal Photos</h2>
-    <input type="text" id="pTitle" placeholder="Entry title (e.g. Summer 2024 Notebook)" />
-    <input type="date" id="pDate" />
-    <input type="text" id="pLocation" placeholder="Location (optional)" />
-    <textarea id="pNotes" rows="2" placeholder="Notes or transcript (optional)"></textarea>
+    <h2>3. Batch Physical Journal Photos (Auto-Transcribe &amp; Auto-Date)</h2>
+    <p class="sub" style="margin-bottom:10px;">Select 1 or 50+ notebook page photos at once. With Auto-Transcribe checked, each page is transcribed immediately, dated from the handwritten date on the page, and added to your phone's Review Queue.</p>
+    <label style="display:flex;align-items:center;gap:8px;margin:8px 0 12px;cursor:pointer;">
+      <input type="checkbox" id="pAutoTranscribe" __AUTO_TRANSCRIBE_CHECKED__ style="width:auto;margin:0;" onchange="toggleManualPhotoFields()" />
+      <span><strong>Auto-transcribe &amp; auto-date each page into Review Queue</strong></span>
+    </label>
+    <div id="pManualFields">
+      <input type="text" id="pTitle" placeholder="Entry title (e.g. Summer 2024 Notebook)" />
+      <input type="date" id="pDate" />
+      <input type="text" id="pLocation" placeholder="Location (optional)" />
+      <textarea id="pNotes" rows="2" placeholder="Notes or transcript (optional)"></textarea>
+    </div>
     <input type="file" id="photoFiles" multiple accept="image/*" />
-    <button onclick="uploadPhotos()">Save Photos Entry</button>
+    <button onclick="uploadPhotos()">Upload Journal Photos</button>
     <div id="photoStatus" class="status"></div>
   </div>
 
   <div class="card">
-    <h2>4. Voice & Handwriting Transcription Key</h2>
+    <h2>4. Voice &amp; Handwriting Transcription Key</h2>
     <p class="sub" style="margin-bottom:10px;">Status: <strong id="tCurrent">__TRANSCRIPTION_STATUS__</strong><br/>Stored only on your Light Phone. Gemini (aistudio.google.com) offers a free tier and transcribes both voice memos and handwritten notebook photos.</p>
     <select id="tProvider">
       <option value="GEMINI">Google Gemini (3.8 Flash+)</option>
@@ -594,6 +621,11 @@ class WifiJournalServer(
 
 <script>
 document.getElementById('tProvider').value = '__SELECTED_PROVIDER__';
+function toggleManualPhotoFields() {
+  const auto = document.getElementById('pAutoTranscribe').checked;
+  document.getElementById('pManualFields').style.display = auto ? 'none' : 'block';
+}
+toggleManualPhotoFields();
 async function uploadJournal() {
   const files = document.getElementById('journalFiles').files;
   const st = document.getElementById('journalStatus');
@@ -623,19 +655,39 @@ async function uploadVoice() {
   } catch (e) { st.textContent = 'Error: ' + e; }
 }
 async function uploadPhotos() {
-  const files = document.getElementById('photoFiles').files;
+  const files = Array.from(document.getElementById('photoFiles').files);
   const st = document.getElementById('photoStatus');
   if (!files.length) { st.textContent = 'Select at least one image.'; return; }
-  st.textContent = 'Uploading photos...';
-  const fd = new FormData();
-  fd.append('title', document.getElementById('pTitle').value);
-  fd.append('date', document.getElementById('pDate').value);
-  fd.append('location', document.getElementById('pLocation').value);
-  fd.append('notes', document.getElementById('pNotes').value);
-  for (const f of files) fd.append('photo', f, f.name);
+  const autoTranscribe = document.getElementById('pAutoTranscribe').checked;
   try {
-    const res = await fetch('/import/photos', { method: 'POST', body: fd });
-    st.textContent = await res.text();
+    if (autoTranscribe) {
+      // Upload in smooth chunks of 4 so even 50+ high-res photos stream cleanly and
+      // transcription starts immediately on page 1 while later pages upload.
+      const chunkSize = 4;
+      let uploaded = 0;
+      for (let i = 0; i < files.length; i += chunkSize) {
+        const chunk = files.slice(i, i + chunkSize);
+        st.textContent = 'Uploading & queuing ' + (uploaded + 1) + '–' + (uploaded + chunk.length) + ' of ' + files.length + '...';
+        const fd = new FormData();
+        fd.append('autoTranscribe', 'true');
+        for (const f of chunk) fd.append('photo', f, f.name);
+        const res = await fetch('/import/photos', { method: 'POST', body: fd });
+        if (!res.ok) { st.textContent = 'Error: ' + await res.text(); return; }
+        uploaded += chunk.length;
+      }
+      st.textContent = 'Queued ' + uploaded + ' photo(s) for auto-transcription & date detection! Check Review on your Light Phone.';
+    } else {
+      st.textContent = 'Uploading photos...';
+      const fd = new FormData();
+      fd.append('autoTranscribe', 'false');
+      fd.append('title', document.getElementById('pTitle').value);
+      fd.append('date', document.getElementById('pDate').value);
+      fd.append('location', document.getElementById('pLocation').value);
+      fd.append('notes', document.getElementById('pNotes').value);
+      for (const f of files) fd.append('photo', f, f.name);
+      const res = await fetch('/import/photos', { method: 'POST', body: fd });
+      st.textContent = await res.text();
+    }
   } catch (e) { st.textContent = 'Error: ' + e; }
 }
 async function saveTranscription() {

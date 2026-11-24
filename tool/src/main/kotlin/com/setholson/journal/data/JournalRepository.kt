@@ -3,12 +3,15 @@ package com.setholson.journal.data
 import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.db.JournalEntryEntity
 import com.setholson.journal.db.JournalSettingEntity
+import com.setholson.journal.db.PendingTranscriptionEntity
 import com.setholson.journal.db.WellnessSessionEntity
 import com.setholson.journal.model.ImportReport
 import com.setholson.journal.model.JournalEntry
 import com.setholson.journal.model.JournalMood
 import com.setholson.journal.model.JournalSettings
 import com.setholson.journal.model.JournalStats
+import com.setholson.journal.model.PendingTranscription
+import com.setholson.journal.model.PendingTranscriptionStatus
 import com.thelightphone.sdk.SealedLightContext
 import com.thelightphone.sdk.buildDatabase
 import kotlinx.coroutines.Dispatchers
@@ -308,8 +311,98 @@ class JournalRepository(
     }
 
     // -------------------------------------------------------------------------
+    // Pending Physical Journal Transcriptions (Batch Review Queue)
+    // -------------------------------------------------------------------------
+
+    suspend fun getAllPendingTranscriptions(): List<PendingTranscription> = withContext(Dispatchers.IO) {
+        database.journalDao().getAllPendingTranscriptions().map { it.toModel() }
+    }
+
+    suspend fun getPendingTranscriptionById(id: Long): PendingTranscription? = withContext(Dispatchers.IO) {
+        database.journalDao().getPendingTranscriptionById(id)?.toModel()
+    }
+
+    suspend fun savePendingTranscription(item: PendingTranscription): Long = withContext(Dispatchers.IO) {
+        database.journalDao().upsertPendingTranscription(item.toEntity())
+    }
+
+    suspend fun confirmPendingTranscription(id: Long): Long? = withContext(Dispatchers.IO) {
+        val entity = database.journalDao().getPendingTranscriptionById(id) ?: return@withContext null
+        val item = entity.toModel()
+        val settings = getSettings()
+        val entryId = createPhysicalJournalEntry(
+            title = item.title.ifBlank {
+                item.transcribedText.lineSequence().firstOrNull { it.isNotBlank() }?.take(48).orEmpty()
+                    .ifBlank { "Physical Journal Page" }
+            },
+            notes = item.transcribedText.trim(),
+            dateIso = item.detectedDateIso.ifBlank { null },
+            location = settings.defaultCity,
+            photoFileNames = listOf(item.photoFileName),
+        )
+        database.journalDao().deletePendingTranscription(id)
+        entryId
+    }
+
+    suspend fun confirmAllReadyTranscriptions(): Int = withContext(Dispatchers.IO) {
+        val ready = database.journalDao().getAllPendingTranscriptions()
+            .map { it.toModel() }
+            .filter { it.status == PendingTranscriptionStatus.READY }
+        val settings = getSettings()
+        var confirmed = 0
+        for (item in ready) {
+            createPhysicalJournalEntry(
+                title = item.title.ifBlank {
+                    item.transcribedText.lineSequence().firstOrNull { it.isNotBlank() }?.take(48).orEmpty()
+                        .ifBlank { "Physical Journal Page" }
+                },
+                notes = item.transcribedText.trim(),
+                dateIso = item.detectedDateIso.ifBlank { null },
+                location = settings.defaultCity,
+                photoFileNames = listOf(item.photoFileName),
+            )
+            database.journalDao().deletePendingTranscription(item.id)
+            confirmed++
+        }
+        confirmed
+    }
+
+    suspend fun discardPendingTranscription(id: Long) = withContext(Dispatchers.IO) {
+        val existing = database.journalDao().getPendingTranscriptionById(id)
+        database.journalDao().deletePendingTranscription(id)
+        existing?.photoFileName?.takeIf { it.isNotBlank() }?.let { rel ->
+            runCatching { File(photosDir, rel).delete() }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Mapping helpers
     // -------------------------------------------------------------------------
+
+    private fun PendingTranscriptionEntity.toModel(): PendingTranscription = PendingTranscription(
+        id = id,
+        photoFileName = photoFileName,
+        originalFileName = originalFileName,
+        status = runCatching { PendingTranscriptionStatus.valueOf(status) }
+            .getOrDefault(PendingTranscriptionStatus.QUEUED),
+        detectedDateIso = detectedDateIso,
+        title = title,
+        transcribedText = transcribedText,
+        errorMessage = errorMessage,
+        createdAtEpochMs = createdAtEpochMs,
+    )
+
+    private fun PendingTranscription.toEntity(): PendingTranscriptionEntity = PendingTranscriptionEntity(
+        id = id,
+        photoFileName = photoFileName,
+        originalFileName = originalFileName,
+        status = status.name,
+        detectedDateIso = detectedDateIso,
+        title = title,
+        transcribedText = transcribedText,
+        errorMessage = errorMessage,
+        createdAtEpochMs = createdAtEpochMs,
+    )
 
     private fun JournalEntryEntity.toModel(): JournalEntry {
         val photos = runCatching {
@@ -376,7 +469,10 @@ class JournalRepository(
                     JournalDatabase::class.java,
                     DATABASE_NAME,
                 ) {
-                    addMigrations(JournalDatabase.MIGRATION_1_2)
+                    addMigrations(
+                        JournalDatabase.MIGRATION_1_2,
+                        JournalDatabase.MIGRATION_2_3,
+                    )
                 }
             },
             filesDir = lightContext.filesDir,

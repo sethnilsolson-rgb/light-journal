@@ -10,21 +10,105 @@ import kotlin.math.exp
 import kotlin.math.min
 import kotlin.math.sin
 
+data class AudioCueMarker(
+    val offsetSec: Int,
+    val cue: String, // "COUNTDOWN_3", "COUNTDOWN_2", "COUNTDOWN_1", "BEGIN", "Inhale", "Hold", "Exhale", "TRANSITION"
+)
+
 /**
  * Pure-Kotlin PCM WAV generator for the screen-off Meditation Timer.
  *
  * Uses lightweight cached WAV files inside `filesDir/wellness_audio/`:
  * - 8 kHz, 8-bit unsigned PCM mono for silent countdown intervals (only ~8 KB/sec).
+ * - 11.025 kHz, 16-bit signed PCM mono for ONE continuous countdown + breathing track so
+ *   detached playback never drops audio focus or trips across tiny 4-second item boundaries.
  * - 22.05 kHz, 16-bit signed PCM mono for a warm 3-strike singing-bowl completion chime.
  */
 object WellnessAudioSynth {
 
     private const val SILENCE_SAMPLE_RATE = 8_000
+    private const val CUE_TRACK_SAMPLE_RATE = 11_025
     private const val CHIME_SAMPLE_RATE = 22_050
     private const val WAV_HEADER_BYTES = 44
 
     fun audioDir(filesDir: File): File =
         File(filesDir, "wellness_audio").apply { if (!exists()) mkdirs() }
+
+    /**
+     * Synthesizes ONE single continuous WAV file spanning [durationSec] seconds (covering the
+     * 3-2-1 start countdown + all breathing cycles + transition into silent meditation).
+     *
+     * Playing one unbroken WAV through LightOS's detached `LightAudioService` eliminates
+     * per-4-second queue transitions that caused timer jumps and screen-off haptic drops.
+     */
+    fun writeContinuousCueTrackWav(
+        filesDir: File,
+        durationSec: Int,
+        cues: List<AudioCueMarker>,
+        playTones: Boolean,
+        fileName: String = "session_intro_active.wav",
+    ): File {
+        require(durationSec > 0) { "durationSec must be positive" }
+        val dir = audioDir(filesDir)
+        val outFile = File(dir, fileName)
+        if (!playTones || cues.isEmpty()) {
+            writeSilence8BitWav(outFile, SILENCE_SAMPLE_RATE, durationSec)
+            return outFile
+        }
+
+        val sr = CUE_TRACK_SAMPLE_RATE
+        val totalSamples = sr * durationSec
+        val pcm = ShortArray(totalSamples)
+
+        fun mixTone(
+            startSec: Double,
+            lengthSec: Double,
+            freqStartHz: Double,
+            freqEndHz: Double,
+            volume: Double,
+            decayRate: Double,
+            harmonic2Gain: Double = 0.22,
+        ) {
+            val startIdx = (startSec * sr).toInt().coerceIn(0, totalSamples)
+            val endIdx = ((startSec + lengthSec) * sr).toInt().coerceIn(startIdx, totalSamples)
+            val attackSec = 0.014
+            var phase = 0.0
+            for (i in startIdx until endIdx) {
+                val dt = (i - startIdx).toDouble() / sr
+                val frac = (dt / lengthSec).coerceIn(0.0, 1.0)
+                val freq = freqStartHz + (freqEndHz - freqStartHz) * frac
+                phase += 2.0 * PI * freq / sr
+                val attack = min(1.0, dt / attackSec)
+                val release = if (lengthSec - dt < 0.03) ((lengthSec - dt) / 0.03).coerceAtLeast(0.0) else 1.0
+                val env = attack * exp(-decayRate * dt) * release
+                val sample = (sin(phase) + harmonic2Gain * sin(phase * 2.0)) * env * volume
+                val existing = pcm[i].toDouble() / Short.MAX_VALUE
+                val combined = (existing + sample).coerceIn(-0.92, 0.92)
+                pcm[i] = (combined * Short.MAX_VALUE).toInt().toShort()
+            }
+        }
+
+        for (marker in cues) {
+            val t = marker.offsetSec.toDouble()
+            if (t >= durationSec) continue
+            when (marker.cue) {
+                "COUNTDOWN_3" -> mixTone(t, 0.18, 396.0, 396.0, volume = 0.34, decayRate = 10.0)
+                "COUNTDOWN_2" -> mixTone(t, 0.18, 440.0, 440.0, volume = 0.36, decayRate = 10.0)
+                "COUNTDOWN_1" -> mixTone(t, 0.42, 528.0, 528.0, volume = 0.44, decayRate = 5.5)
+                "BEGIN" -> mixTone(t, 0.95, 432.0, 432.0, volume = 0.42, decayRate = 3.2, harmonic2Gain = 0.30)
+                "Inhale" -> mixTone(t, 0.32, 396.0, 460.0, volume = 0.28, decayRate = 5.0)
+                "Hold" -> mixTone(t, 0.16, 440.0, 440.0, volume = 0.18, decayRate = 11.0)
+                "Exhale" -> mixTone(t, 0.38, 440.0, 352.0, volume = 0.26, decayRate = 4.5)
+                "TRANSITION" -> {
+                    mixTone(t, 1.35, 432.0, 432.0, volume = 0.45, decayRate = 2.4, harmonic2Gain = 0.32)
+                    mixTone(t + 0.30, 1.15, 648.0, 648.0, volume = 0.28, decayRate = 2.8, harmonic2Gain = 0.20)
+                }
+            }
+        }
+
+        writePcm16Wav(outFile, sr, pcm)
+        return outFile
+    }
 
     /**
      * Ensures a silent mono WAV of [durationSec] seconds exists on disk.
