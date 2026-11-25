@@ -655,7 +655,8 @@ class EntryEditorScreen(
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
             val bg = LightThemeTokens.colors.background
-            val sidePad = 1.5f.gridUnitsAsDp()
+            val startPad = 10.dp
+            val sidePad = 4.dp
 
             Box(
                 modifier = Modifier
@@ -740,7 +741,7 @@ class EntryEditorScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
-                                .padding(start = sidePad),
+                                .padding(start = startPad),
                         ) {
                             Spacer(modifier = Modifier.height(4.dp))
 
@@ -1091,7 +1092,7 @@ private fun ContextRow(
     value: String,
     onClick: () -> Unit,
 ) {
-    val sidePad = 1.5f.gridUnitsAsDp()
+    val sidePad = 4.dp
     val content = LightThemeTokens.colors.content
     Column(
         modifier = Modifier

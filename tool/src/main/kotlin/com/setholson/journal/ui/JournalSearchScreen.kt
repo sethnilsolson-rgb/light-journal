@@ -139,7 +139,8 @@ class JournalSearchScreen(
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
             val bg = LightThemeTokens.colors.background
-            val sidePad = 1.5f.gridUnitsAsDp()
+            val sidePad = 10.dp
+            val scrollEndPad = 4.dp
 
             Box(
                 modifier = Modifier
@@ -210,7 +211,7 @@ class JournalSearchScreen(
                                 text = "${results.size} ${if (results.size == 1) "entry" else "entries"}",
                                 variant = LightTextVariant.Detail,
                                 lighten = true,
-                                modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
+                                modifier = Modifier.padding(end = scrollEndPad, bottom = 6.dp),
                             )
 
                             val fmt = SimpleDateFormat("EEE, MMM d, yyyy", Locale.US)
@@ -223,12 +224,12 @@ class JournalSearchScreen(
                                             EntryDetailScreen(act, entryId = entry.id)
                                         })
                                     },
-                                    modifier = Modifier.padding(end = sidePad),
+                                    modifier = Modifier.padding(end = scrollEndPad),
                                 )
                                 HorizontalDivider(
                                     thickness = 0.5.dp,
                                     color = content.copy(alpha = 0.16f),
-                                    modifier = Modifier.padding(end = sidePad),
+                                    modifier = Modifier.padding(end = scrollEndPad),
                                 )
                             }
                             Spacer(modifier = Modifier.height(16.dp))

@@ -3,6 +3,8 @@ package com.setholson.journal.ui
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -39,6 +42,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
@@ -81,6 +85,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private enum class ReviewEditOverlay {
@@ -888,12 +893,13 @@ private fun SplitPhotoBodyEditor(
 ) {
     val content = LightThemeTokens.colors.content
     val bg = LightThemeTokens.colors.background
-    val sidePad = 1.5f.gridUnitsAsDp()
+    val edgePad = 10.dp
 
     val keyboardViewModel = rememberJournalKeyboardViewModel(
         state = state,
         singleLine = false,
         initialCaps = false,
+        autoCapitalize = true,
         keyboardOptionsFlow = keyboardOptionsFlow,
         vibrator = vibrator,
         onReturn = {},
@@ -901,16 +907,32 @@ private fun SplitPhotoBodyEditor(
     )
 
     val textStr = state.text.toString()
+    val cursorIndex = state.selection.min.coerceIn(0, textStr.length)
     val scrollState = rememberScrollState()
     var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var viewportHeightPx by remember { mutableIntStateOf(0) }
     var cursorVisible by remember { mutableStateOf(true) }
     var fullPhoto by remember { mutableStateOf(false) }
 
-    LaunchedEffect(textStr, state.selection.min) {
+    LaunchedEffect(textStr, cursorIndex) {
         cursorVisible = true
         while (true) {
             delay(550L)
             cursorVisible = !cursorVisible
+        }
+    }
+
+    LaunchedEffect(textStr.length, cursorIndex, textLayout, viewportHeightPx) {
+        val layout = textLayout ?: return@LaunchedEffect
+        if (viewportHeightPx <= 0) return@LaunchedEffect
+        val safePos = cursorIndex.coerceIn(0, layout.layoutInput.text.length)
+        val rect = layout.getCursorRect(safePos)
+        val curScroll = scrollState.value
+        val pad = 24
+        if (rect.bottom.roundToInt() + pad > curScroll + viewportHeightPx) {
+            scrollState.scrollTo((rect.bottom.roundToInt() + pad - viewportHeightPx).coerceAtLeast(0))
+        } else if (rect.top.roundToInt() - pad < curScroll) {
+            scrollState.scrollTo((rect.top.roundToInt() - pad).coerceAtLeast(0))
         }
     }
 
@@ -942,30 +964,65 @@ private fun SplitPhotoBodyEditor(
                 .border(0.5.dp, content.copy(alpha = 0.35f)),
         )
 
-        // Middle ~30%: Scrollable editable transcription right above keyboard
+        // Middle ~30%: Full-width scrollable editable transcription right above keyboard
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(0.55f)
-                .padding(horizontal = sidePad, vertical = 4.dp),
+                .onSizeChanged { viewportHeightPx = it.height },
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(scrollState),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .pointerInput(Unit) {
-                            detectTapGestures { tapOffset ->
-                                textLayout?.let { layout ->
-                                    val pos = layout.getOffsetForPosition(tapOffset)
-                                    state.edit { selection = TextRange(pos) }
+                    .verticalScroll(scrollState)
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val startPos = down.position
+                            var moved = false
+                            var draggedHorizontally = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    if (!moved) {
+                                        val layout = textLayout
+                                        if (layout != null) {
+                                            val localX = (startPos.x - 10.dp.toPx()).coerceAtLeast(0f)
+                                            val localY = (startPos.y - 6.dp.toPx()).coerceAtLeast(0f)
+                                            val pos = if (localY > layout.size.height) {
+                                                state.text.length
+                                            } else {
+                                                layout.getOffsetForPosition(Offset(localX, localY))
+                                            }
+                                            state.edit { selection = TextRange(pos.coerceIn(0, length)) }
+                                        }
+                                    }
+                                    break
+                                }
+                                val dx = abs(change.position.x - startPos.x)
+                                val dy = abs(change.position.y - startPos.y)
+                                if (dx > viewConfiguration.touchSlop || dy > viewConfiguration.touchSlop) {
+                                    moved = true
+                                    if (!draggedHorizontally && dx > dy * 1.6f) {
+                                        draggedHorizontally = true
+                                    }
+                                }
+                                if (draggedHorizontally) {
+                                    val layout = textLayout
+                                    if (layout != null) {
+                                        val localX = (change.position.x - 10.dp.toPx()).coerceAtLeast(0f)
+                                        val localY = (change.position.y - 6.dp.toPx()).coerceAtLeast(0f)
+                                        val pos = layout.getOffsetForPosition(Offset(localX, localY))
+                                        state.edit { selection = TextRange(pos.coerceIn(0, length)) }
+                                    }
                                 }
                             }
-                        },
-                ) {
+                        }
+                    }
+                    .padding(horizontal = edgePad, vertical = 6.dp),
+            ) {
+                Box(modifier = Modifier.fillMaxWidth()) {
                     BasicText(
                         text = textStr,
                         style = bodyStyle,
@@ -975,8 +1032,8 @@ private fun SplitPhotoBodyEditor(
                     )
                     if (cursorVisible) {
                         textLayout?.let { layout ->
-                            val cursorPos = state.selection.min.coerceIn(0, layout.layoutInput.text.length)
-                            val rect = layout.getCursorRect(cursorPos)
+                            val safePos = cursorIndex.coerceIn(0, layout.layoutInput.text.length)
+                            val rect = layout.getCursorRect(safePos)
                             Box(
                                 modifier = Modifier
                                     .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
@@ -987,10 +1044,16 @@ private fun SplitPhotoBodyEditor(
                         }
                     }
                 }
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
 
-        HorizontalDivider(thickness = 1.dp, color = content.copy(alpha = 0.7f))
+        Spacer(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(content.copy(alpha = 0.35f)),
+        )
 
         LightEmbeddedLp3Keyboard(
             viewModel = keyboardViewModel,

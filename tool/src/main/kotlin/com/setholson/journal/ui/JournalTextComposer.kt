@@ -1,7 +1,8 @@
 package com.setholson.journal.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +30,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -56,15 +58,13 @@ import com.thelightphone.sdk.ui.LightThemeTokens
 import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.LocalHapticsEnabled
-import com.thelightphone.sdk.ui.designVerticalPxToDp
 import com.thelightphone.sdk.ui.designVerticalPxToSp
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.keyboard.LightEmbeddedLp3Keyboard
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.abs
 import kotlin.math.roundToInt
-
-private const val INPUT_UNDERLINE_THICKNESS_PX = 3f
 
 /**
  * Scales a [LightThemeTokens.typography] style using LightOS's exact screen-height scaling,
@@ -87,15 +87,38 @@ internal fun lightScaledTextStyle(base: TextStyle, color: Color): TextStyle = ba
 )
 
 /**
+ * Checks whether the cursor position should auto-capitalize (start of text, after newline,
+ * or after sentence-ending punctuation `. `, `! `, `? `), matching native LightOS Notes/Messages.
+ */
+internal fun shouldAutoCapitalize(text: CharSequence, cursorPos: Int): Boolean {
+    val pos = cursorPos.coerceIn(0, text.length)
+    if (pos == 0) return true
+    val before = text.subSequence(0, pos)
+    if (before.endsWith('\n')) return true
+    val trimmedRight = before.trimEnd(' ')
+    val trailingSpaces = before.length - trimmedRight.length
+    if (trailingSpaces >= 1 && trimmedRight.isNotEmpty()) {
+        val last = trimmedRight[trimmedRight.length - 1]
+        if (last == '.' || last == '!' || last == '?') return true
+    }
+    return false
+}
+
+/**
  * Keyboard callback wired directly to Compose [TextFieldState] and Light SDK's [LightVibrator]
  * (zero LocalContext access, 100% sandbox compliant).
+ * Supports native double-space-for-period and automatic sentence capitalization.
  */
 private class JournalKeyboardCallback(
     private val state: TextFieldState,
     private val singleLine: Boolean,
+    private val doubleSpacePeriod: Boolean,
     private val onReturn: () -> Unit,
     private val onHaptic: () -> Unit,
+    private val onSyncCaps: () -> Unit,
 ) : Lp3RepeatableKeyboardCallback {
+
+    private var lastSpaceTapMs: Long = 0L
 
     override fun onKeyPressed(code: Int) {
         onHaptic()
@@ -103,20 +126,51 @@ private class JournalKeyboardCallback(
 
     override fun onSpecialKeyPressed(key: SpecialKey) {
         onHaptic()
-        if (key == SpecialKey.Space) insertAtCursor(" ")
+        if (key == SpecialKey.Space) {
+            val now = System.currentTimeMillis()
+            val pos = state.selection.min
+            val canDoubleSpace = doubleSpacePeriod &&
+                (now - lastSpaceTapMs) <= 450L &&
+                pos >= 2 &&
+                state.text[pos - 1] == ' ' &&
+                state.text[pos - 2].isLetterOrDigit()
+            if (canDoubleSpace) {
+                state.edit {
+                    replace(pos - 1, pos, ". ")
+                    selection = TextRange(pos + 1)
+                }
+                lastSpaceTapMs = 0L
+            } else {
+                insertAtCursor(" ")
+                lastSpaceTapMs = now
+            }
+            onSyncCaps()
+        }
     }
 
     override fun onKeyReleased(code: Int) {
+        lastSpaceTapMs = 0L
         insertCodePoint(code)
+        onSyncCaps()
     }
 
     override fun onSpecialKeyReleased(key: SpecialKey) {
         when (key) {
             SpecialKey.Backspace -> {
+                lastSpaceTapMs = 0L
                 val before = state.text.subSequence(0, state.selection.min)
                 deleteBeforeCursor(surrogateAwareDeleteCount(before))
+                onSyncCaps()
             }
-            SpecialKey.Return -> if (singleLine) onReturn() else insertAtCursor("\n")
+            SpecialKey.Return -> {
+                lastSpaceTapMs = 0L
+                if (singleLine) {
+                    onReturn()
+                } else {
+                    insertAtCursor("\n")
+                    onSyncCaps()
+                }
+            }
             else -> Unit
         }
     }
@@ -125,8 +179,10 @@ private class JournalKeyboardCallback(
 
     override fun onSpecialKeyLongPressed(key: SpecialKey) {
         if (key == SpecialKey.Backspace) {
+            lastSpaceTapMs = 0L
             val before = state.text.subSequence(0, state.selection.min)
             deleteBeforeCursor(deleteWordCount(before))
+            onSyncCaps()
         }
     }
 
@@ -139,7 +195,9 @@ private class JournalKeyboardCallback(
     }
 
     override fun onSubmitWord(word: CharSequence) {
+        lastSpaceTapMs = 0L
         insertAtCursor(word.toString())
+        onSyncCaps()
     }
 
     private fun insertCodePoint(code: Int) {
@@ -187,36 +245,52 @@ internal fun rememberJournalKeyboardViewModel(
     vibrator: LightVibrator,
     onReturn: () -> Unit,
     editorKey: Any,
+    autoCapitalize: Boolean = initialCaps,
 ): Lp3KeyboardViewModel<*> {
     val currentOnReturn by rememberUpdatedState(onReturn)
     val hapticsEnabled = LocalHapticsEnabled.current
     val currentOnHaptic by rememberUpdatedState {
         if (hapticsEnabled) runCatching { vibrator.click() }
     }
-    return remember(editorKey, state, singleLine) {
+    return remember(editorKey, state, singleLine, autoCapitalize) {
+        var vmRef: EnQwertyLp3KeyboardViewModel<Unit>? = null
         val callback = JournalKeyboardCallback(
             state = state,
             singleLine = singleLine,
+            doubleSpacePeriod = !singleLine || autoCapitalize,
             onReturn = { currentOnReturn() },
             onHaptic = { currentOnHaptic() },
+            onSyncCaps = {
+                if (autoCapitalize) {
+                    val wantCaps = shouldAutoCapitalize(state.text, state.selection.min)
+                    vmRef?.setCapsMode(wantCaps)
+                }
+            },
         )
         EnQwertyLp3KeyboardViewModel<Unit>(
             callback,
             keyboardOptionsFlow = keyboardOptionsFlow,
             optionsForLayout = { LayoutOptions(displayCloseButton = !it.isRootLayout) },
-        ).apply {
-            if (initialCaps) setCapsMode(true)
+        ).also { vm ->
+            vmRef = vm
+            if (autoCapitalize) {
+                vm.setCapsMode(shouldAutoCapitalize(state.text, state.selection.min))
+            } else if (initialCaps) {
+                vm.setCapsMode(true)
+            }
         }
     }
 }
 
 /**
- * Seamless stock LightOS Notes & Messages-style multiline composer for Journal entries:
+ * Edge-to-edge LightOS Notes & Texting-style multiline composer for Journal entries:
+ * - Full-width writing canvas (10dp clean margin) with full-bleed hairline dividers top & bottom
  * - Authentic LightOS typeface & paragraph typography ([LightThemeTokens.typography.paragraph])
- * - Anchored cleanly above the keyboard, rising naturally as you write
- * - Effortless vertical scrolling with tap-to-place cursor (never fights vertical scroll!)
+ * - Natural top-aligned scrolling canvas: tap anywhere (empty space below jumps cursor to end),
+ *   horizontal drag scrubs cursor, vertical drag scrolls smoothly
+ * - Cursor-in-view auto-scroll whether typing at the end or editing earlier paragraphs
+ * - Sentence auto-capitalization + double-space-for-period
  * - Live draft sync via [onTextChanged] so paragraphs are never lost
- * - Clean LightOS top bar & single "Save" bottom bar
  */
 @Composable
 fun JournalNotesComposer(
@@ -239,7 +313,8 @@ fun JournalNotesComposer(
     val keyboardViewModel = rememberJournalKeyboardViewModel(
         state = state,
         singleLine = false,
-        initialCaps = state.text.isEmpty(),
+        initialCaps = true,
+        autoCapitalize = true,
         keyboardOptionsFlow = keyboardOptionsFlow,
         vibrator = vibrator,
         onReturn = {},
@@ -247,6 +322,7 @@ fun JournalNotesComposer(
     )
 
     val textStr = state.text.toString()
+    val cursorIndex = state.selection.min.coerceIn(0, textStr.length)
     val currentOnTextChanged by rememberUpdatedState(onTextChanged)
 
     // Continuously mirror every edit back into the draft so text can never be lost
@@ -262,11 +338,9 @@ fun JournalNotesComposer(
     val scrollState = rememberScrollState()
     var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
     var viewportHeightPx by remember { mutableIntStateOf(0) }
-    var lastTextLength by remember { mutableIntStateOf(textStr.length) }
     var cursorVisible by remember { mutableStateOf(true) }
 
-    // Gentle cursor blink matching stock LightOS text fields
-    LaunchedEffect(textStr, state.selection.min) {
+    LaunchedEffect(textStr, cursorIndex) {
         cursorVisible = true
         while (true) {
             delay(550L)
@@ -274,17 +348,23 @@ fun JournalNotesComposer(
         }
     }
 
-    // Only auto-scroll down when text grows while typing at the end — NEVER fights scrolling up
-    LaunchedEffect(textStr.length) {
-        val grew = textStr.length > lastTextLength
-        lastTextLength = textStr.length
-        if (grew && state.selection.min >= (textStr.length - 1).coerceAtLeast(0)) {
-            scrollState.scrollTo(scrollState.maxValue)
+    // Keep the blinking cursor scrolled cleanly into view whether typing at end or mid-entry
+    LaunchedEffect(textStr.length, cursorIndex, textLayout, viewportHeightPx) {
+        val layout = textLayout ?: return@LaunchedEffect
+        if (viewportHeightPx <= 0) return@LaunchedEffect
+        val safePos = cursorIndex.coerceIn(0, layout.layoutInput.text.length)
+        val rect = layout.getCursorRect(safePos)
+        val curScroll = scrollState.value
+        val pad = 32
+        if (rect.bottom.roundToInt() + pad > curScroll + viewportHeightPx) {
+            scrollState.scrollTo((rect.bottom.roundToInt() + pad - viewportHeightPx).coerceAtLeast(0))
+        } else if (rect.top.roundToInt() - pad < curScroll) {
+            scrollState.scrollTo((rect.top.roundToInt() - pad).coerceAtLeast(0))
         }
     }
 
     val bodyStyle = lightScaledTextStyle(LightThemeTokens.typography.paragraph, content)
-    val sidePad = 2f.gridUnitsAsDp()
+    val edgePad = 10.dp
 
     Column(
         modifier = Modifier
@@ -297,7 +377,17 @@ fun JournalNotesComposer(
                 onClick = { onBack(state.text.toString()) },
             ),
             center = LightTopBarCenter.Text(topCenterText),
-            modifier = Modifier.padding(bottom = 0.2f.gridUnitsAsDp()),
+            rightButton = LightBarButton.Text(
+                text = "Done",
+                onClick = { onSave(state.text.toString()) },
+            ),
+        )
+
+        Spacer(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(content.copy(alpha = 0.18f)),
         )
 
         if (promptHint.isNotBlank()) {
@@ -309,73 +399,107 @@ fun JournalNotesComposer(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = sidePad, vertical = 2.dp),
+                    .padding(horizontal = edgePad, vertical = 4.dp),
+            )
+            Spacer(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(content.copy(alpha = 0.12f)),
             )
         }
 
-        // Bottom-anchored, upward-rising scrollable composer right above the keyboard
+        // Edge-to-edge scrollable Notes/Messages canvas filling the entire space above keyboard
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .onSizeChanged { viewportHeightPx = it.height },
         ) {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(start = sidePad, end = sidePad),
-                contentAlignment = Alignment.BottomStart,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .verticalScroll(scrollState)
-                        .padding(top = 6.dp, bottom = 8.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .pointerInput(Unit) {
-                                detectTapGestures { tapOffset ->
-                                    textLayout?.let { layout ->
-                                        val pos = layout.getOffsetForPosition(tapOffset)
-                                        state.edit { selection = TextRange(pos) }
+                    .verticalScroll(scrollState)
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val startPos = down.position
+                            var moved = false
+                            var draggedHorizontally = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    if (!moved) {
+                                        val layout = textLayout
+                                        if (layout != null) {
+                                            val localX = (startPos.x - 10.dp.toPx()).coerceAtLeast(0f)
+                                            val localY = (startPos.y - 8.dp.toPx()).coerceAtLeast(0f)
+                                            val pos = if (localY > layout.size.height) {
+                                                state.text.length
+                                            } else {
+                                                layout.getOffsetForPosition(Offset(localX, localY))
+                                            }
+                                            state.edit { selection = TextRange(pos.coerceIn(0, length)) }
+                                        }
+                                    }
+                                    break
+                                }
+                                val dx = abs(change.position.x - startPos.x)
+                                val dy = abs(change.position.y - startPos.y)
+                                if (dx > viewConfiguration.touchSlop || dy > viewConfiguration.touchSlop) {
+                                    moved = true
+                                    if (!draggedHorizontally && dx > dy * 1.6f) {
+                                        draggedHorizontally = true
                                     }
                                 }
-                            },
-                    ) {
-                        if (textStr.isEmpty()) {
-                            BasicText(
-                                text = placeholder,
-                                style = bodyStyle.copy(color = secondary.copy(alpha = 0.65f)),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                        BasicText(
-                            text = textStr,
-                            style = bodyStyle,
-                            onTextLayout = { textLayout = it },
-                            softWrap = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (cursorVisible) {
-                            textLayout?.let { layout ->
-                                val cursorPos = state.selection.min.coerceIn(0, layout.layoutInput.text.length)
-                                val rect = layout.getCursorRect(cursorPos)
-                                Box(
-                                    modifier = Modifier
-                                        .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
-                                        .width(2.dp)
-                                        .height(with(LocalDensity.current) { rect.height.toDp().coerceAtLeast(16.dp) })
-                                        .background(content),
-                                )
+                                if (draggedHorizontally) {
+                                    val layout = textLayout
+                                    if (layout != null) {
+                                        val localX = (change.position.x - 10.dp.toPx()).coerceAtLeast(0f)
+                                        val localY = (change.position.y - 8.dp.toPx()).coerceAtLeast(0f)
+                                        val pos = layout.getOffsetForPosition(Offset(localX, localY))
+                                        state.edit { selection = TextRange(pos.coerceIn(0, length)) }
+                                    }
+                                }
                             }
                         }
                     }
+                    .padding(horizontal = edgePad, vertical = 8.dp),
+            ) {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    if (textStr.isEmpty()) {
+                        BasicText(
+                            text = placeholder,
+                            style = bodyStyle.copy(color = secondary.copy(alpha = 0.6f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    BasicText(
+                        text = textStr,
+                        style = bodyStyle,
+                        onTextLayout = { textLayout = it },
+                        softWrap = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (cursorVisible) {
+                        textLayout?.let { layout ->
+                            val safePos = cursorIndex.coerceIn(0, layout.layoutInput.text.length)
+                            val rect = layout.getCursorRect(safePos)
+                            Box(
+                                modifier = Modifier
+                                    .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
+                                    .width(2.dp)
+                                    .height(with(LocalDensity.current) { rect.height.toDp().coerceAtLeast(16.dp) })
+                                    .background(content),
+                            )
+                        }
+                    }
                 }
+                Spacer(modifier = Modifier.height(24.dp))
             }
 
-            // Minimal LightOS-style vertical scroll thumb when entry spans multiple screens
+            // Minimal right-edge scroll indicator when entry spans multiple screens
             if (scrollState.maxValue > 0 && viewportHeightPx > 0) {
                 val totalContentPx = viewportHeightPx + scrollState.maxValue
                 val thumbFraction = (viewportHeightPx.toFloat() / totalContentPx.toFloat()).coerceIn(0.14f, 0.85f)
@@ -386,30 +510,28 @@ fun JournalNotesComposer(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(end = 5.dp)
+                        .padding(end = 3.dp)
                         .fillMaxHeight()
-                        .width(2.5.dp),
+                        .width(2.dp),
                 ) {
                     Box(
                         modifier = Modifier
                             .offset { IntOffset(0, thumbTopPx) }
-                            .width(2.5.dp)
+                            .width(2.dp)
                             .height(with(LocalDensity.current) { thumbHeightPx.toDp() })
-                            .background(content.copy(alpha = 0.55f), RoundedCornerShape(2.dp)),
+                            .background(content.copy(alpha = 0.5f), RoundedCornerShape(1.dp)),
                     )
                 }
             }
         }
 
-        // Crisp stock LightOS underline rule directly above the keyboard
+        // Full edge-to-edge hairline divider right above the keyboard
         Spacer(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = sidePad)
-                .height(INPUT_UNDERLINE_THICKNESS_PX.designVerticalPxToDp())
-                .background(content),
+                .height(1.dp)
+                .background(content.copy(alpha = 0.35f)),
         )
-        Spacer(modifier = Modifier.height(0.35f.gridUnitsAsDp()))
 
         LightEmbeddedLp3Keyboard(
             viewModel = keyboardViewModel,
@@ -429,12 +551,12 @@ fun JournalNotesComposer(
 }
 
 /**
- * Centered / above-keyboard single-line text composer for Search, Title, Location,
- * Weather, Date, and Tags:
- * - Authentic LightOS typeface ([LightThemeTokens.typography.copy])
- * - Positioned comfortably in the lower-center right above the keyboard
- * - Clean horizontal scrolling with tap-to-place cursor
- * - Uses clear text labels ("Save" / "Search") matching LightOS text tools
+ * Edge-to-edge single-line / short-field LightOS Texting-style composer for Search, Title,
+ * Location, Weather, Date, Tags, and Settings keys:
+ * - Full-width 10dp-inset field with full-bleed hairline dividers top & bottom
+ * - Blinking cursor with tap-anywhere & horizontal-drag cursor placement + auto-scroll
+ * - Sentence auto-caps when [initialCaps] is enabled
+ * - Clean word actions in both top bar and bottom bar (zero triangles!)
  */
 @Composable
 fun JournalCenteredInputComposer(
@@ -444,7 +566,7 @@ fun JournalCenteredInputComposer(
     vibrator: LightVibrator,
     onSubmit: (String) -> Unit,
     onBack: () -> Unit,
-    submitLabel: String = "Save",
+    submitLabel: String = "Done",
     placeholder: String = "",
     initialCaps: Boolean = false,
     editorKey: Any = title,
@@ -458,6 +580,7 @@ fun JournalCenteredInputComposer(
         state = state,
         singleLine = true,
         initialCaps = initialCaps,
+        autoCapitalize = initialCaps,
         keyboardOptionsFlow = keyboardOptionsFlow,
         vibrator = vibrator,
         onReturn = { onSubmit(state.text.toString()) },
@@ -465,15 +588,36 @@ fun JournalCenteredInputComposer(
     )
 
     val textStr = state.text.toString()
+    val cursorIndex = state.selection.min.coerceIn(0, textStr.length)
     val horizScroll = rememberScrollState()
     var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var viewportWidthPx by remember { mutableIntStateOf(0) }
+    var cursorVisible by remember { mutableStateOf(true) }
 
-    LaunchedEffect(textStr.length) {
-        horizScroll.scrollTo(horizScroll.maxValue)
+    LaunchedEffect(textStr, cursorIndex) {
+        cursorVisible = true
+        while (true) {
+            delay(550L)
+            cursorVisible = !cursorVisible
+        }
     }
 
-    val inputStyle = lightScaledTextStyle(LightThemeTokens.typography.copy, content)
-    val sidePad = 2f.gridUnitsAsDp()
+    LaunchedEffect(textStr.length, cursorIndex, textLayout, viewportWidthPx) {
+        val layout = textLayout ?: return@LaunchedEffect
+        if (viewportWidthPx <= 0) return@LaunchedEffect
+        val safePos = cursorIndex.coerceIn(0, layout.layoutInput.text.length)
+        val rect = layout.getCursorRect(safePos)
+        val curScroll = horizScroll.value
+        val pad = 28
+        if (rect.right.roundToInt() + pad > curScroll + viewportWidthPx) {
+            horizScroll.scrollTo((rect.right.roundToInt() + pad - viewportWidthPx).coerceAtLeast(0))
+        } else if (rect.left.roundToInt() - pad < curScroll) {
+            horizScroll.scrollTo((rect.left.roundToInt() - pad).coerceAtLeast(0))
+        }
+    }
+
+    val inputStyle = lightScaledTextStyle(LightThemeTokens.typography.paragraph, content)
+    val edgePad = 10.dp
 
     Column(
         modifier = Modifier
@@ -486,35 +630,66 @@ fun JournalCenteredInputComposer(
                 onClick = onBack,
             ),
             center = LightTopBarCenter.Text(title),
-            modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
+            rightButton = LightBarButton.Text(
+                text = submitLabel,
+                onClick = { onSubmit(state.text.toString()) },
+            ),
         )
 
-        // Centered slightly low — right above the keyboard for effortless thumb & eye flow
-        Column(
+        Spacer(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(content.copy(alpha = 0.18f)),
+        )
+
+        // Full-width LightOS Texting-style input area anchored cleanly above the keyboard
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = sidePad),
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val startPos = down.position
+                        var moved = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                if (!moved) {
+                                    val layout = textLayout
+                                    if (layout != null) {
+                                        val localX = (startPos.x - 10.dp.toPx() + horizScroll.value).coerceAtLeast(0f)
+                                        val pos = if (localX > layout.size.width) {
+                                            state.text.length
+                                        } else {
+                                            layout.getOffsetForPosition(Offset(localX, 0f))
+                                        }
+                                        state.edit { selection = TextRange(pos.coerceIn(0, length)) }
+                                    }
+                                }
+                                break
+                            }
+                            if (abs(change.position.x - startPos.x) > viewConfiguration.touchSlop) {
+                                moved = true
+                            }
+                        }
+                    }
+                },
+            contentAlignment = Alignment.BottomStart,
         ) {
-            Spacer(modifier = Modifier.weight(1.25f))
-
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(horizScroll)
-                    .pointerInput(Unit) {
-                        detectTapGestures { tapOffset ->
-                            textLayout?.let { layout ->
-                                val pos = layout.getOffsetForPosition(tapOffset)
-                                state.edit { selection = TextRange(pos) }
-                            }
-                        }
-                    },
+                    .onSizeChanged { viewportWidthPx = it.width }
+                    .padding(horizontal = edgePad, vertical = 14.dp)
+                    .horizontalScroll(horizScroll),
             ) {
                 if (textStr.isEmpty() && placeholder.isNotBlank()) {
                     BasicText(
                         text = placeholder,
-                        style = inputStyle.copy(color = secondary.copy(alpha = 0.65f)),
+                        style = inputStyle.copy(color = secondary.copy(alpha = 0.6f)),
                         maxLines = 1,
                         softWrap = false,
                     )
@@ -526,29 +701,28 @@ fun JournalCenteredInputComposer(
                     maxLines = 1,
                     softWrap = false,
                 )
-                textLayout?.let { layout ->
-                    val cursorPos = state.selection.min.coerceIn(0, layout.layoutInput.text.length)
-                    val rect = layout.getCursorRect(cursorPos)
-                    Box(
-                        modifier = Modifier
-                            .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
-                            .width(2.dp)
-                            .height(with(LocalDensity.current) { rect.height.toDp().coerceAtLeast(20.dp) })
-                            .background(content),
-                    )
+                if (cursorVisible) {
+                    textLayout?.let { layout ->
+                        val safePos = cursorIndex.coerceIn(0, layout.layoutInput.text.length)
+                        val rect = layout.getCursorRect(safePos)
+                        Box(
+                            modifier = Modifier
+                                .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
+                                .width(2.dp)
+                                .height(with(LocalDensity.current) { rect.height.toDp().coerceAtLeast(18.dp) })
+                                .background(content),
+                        )
+                    }
                 }
             }
-
-            Spacer(modifier = Modifier.height(0.5f.gridUnitsAsDp()))
-            Spacer(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(INPUT_UNDERLINE_THICKNESS_PX.designVerticalPxToDp())
-                    .background(content),
-            )
-
-            Spacer(modifier = Modifier.weight(0.75f))
         }
+
+        Spacer(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(content.copy(alpha = 0.35f)),
+        )
 
         LightEmbeddedLp3Keyboard(
             viewModel = keyboardViewModel,
