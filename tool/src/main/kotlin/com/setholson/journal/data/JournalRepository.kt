@@ -25,17 +25,40 @@ import java.util.Calendar
 import java.util.Locale
 import java.util.UUID
 
+data class BackupSummary(
+    val entryCount: Int = 0,
+    val photoCount: Int = 0,
+    val audioCount: Int = 0,
+    val totalMediaBytes: Long = 0L,
+)
+
 class JournalRepository(
     private val database: JournalDatabase,
     private val filesDir: File,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
+    val rootFilesDir: File
+        get() = filesDir
+
     val photosDir: File
         get() = File(filesDir, "journal_photos").apply { if (!exists()) mkdirs() }
 
     val audioDir: File
         get() = File(filesDir, "journal_audio").apply { if (!exists()) mkdirs() }
+
+    suspend fun getBackupSummary(): BackupSummary = withContext(Dispatchers.IO) {
+        val entries = database.journalDao().getAllEntriesDesc()
+        val photoFiles = photosDir.listFiles()?.filter { it.isFile }.orEmpty()
+        val audioFiles = audioDir.listFiles()?.filter { it.isFile }.orEmpty()
+        val totalBytes = photoFiles.sumOf { it.length() } + audioFiles.sumOf { it.length() }
+        BackupSummary(
+            entryCount = entries.size,
+            photoCount = photoFiles.size,
+            audioCount = audioFiles.size,
+            totalMediaBytes = totalBytes,
+        )
+    }
 
     // -------------------------------------------------------------------------
     // Settings

@@ -1,7 +1,9 @@
 package com.setholson.journal.data
 
+import android.annotation.SuppressLint
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import com.thelightphone.sdk.LightNotifications
 import com.thelightphone.sdk.LightVibrationUsage
 import com.thelightphone.sdk.LightVibrationWaveform
 import com.thelightphone.sdk.LightVibrator
@@ -21,9 +23,19 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
- * Plays a gentle ~30-second alarm chime + pulsing alarm vibration for scheduled daily
- * Journal and Meditation reminders — works even while the phone screen is off, and
- * stops immediately when the user opens Journal or taps Silence.
+ * Triggers scheduled daily Journal & Meditation reminders reliably even when the phone
+ * screen is off and Android has cold-started the app in the background:
+ *
+ * 1. Posts a real LightOS system notification via [LightNotifications] (`IMPORTANCE_DEFAULT`),
+ *    which triggers LightOS's native lock-screen buzz/alert and notification indicator even
+ *    when `LightActivity` was killed overnight (`latestVibrator == null`).
+ * 2. When `latestVibrator == null` (cold background wakeup) and vibration is enabled, pulses
+ *    the system notification 3 times over ~9 seconds so the user clearly feels the buzzes in
+ *    their pocket while leaving a single notification posted cleanly on the lock screen.
+ * 3. When `latestVibrator != null` (warm process), runs the full 30-second Alarm-channel
+ *    vibration waveform alongside the lock-screen notification.
+ * 4. When chime sound is enabled, plays the 30-second gentle Alarm-channel chime via
+ *    `MediaPlayer(USAGE_ALARM)` while holding WorkManager's wake lock.
  */
 object ReminderAlarmController {
 
@@ -64,26 +76,31 @@ object ReminderAlarmController {
     }
 
     /**
-     * Triggers a ~30-second chime + pulsing alarm vibration (non-blocking, for UI test button).
+     * Triggers a ~30-second reminder alert (non-blocking, for the UI Test Alert button).
      */
     fun triggerReminderAlert(
         filesDir: File,
         playChime: Boolean = true,
         vibrate: Boolean = true,
+        notifications: LightNotifications? = null,
+        notificationTitle: String = "Journal Reminder",
+        notificationText: String = "Test screen-off reminder alert.",
     ) {
-        stopAlarm()
+        stopAlarm(notifications)
         activeAlertJob = scope.launch {
             triggerReminderAlertAndWait(
                 filesDir = filesDir,
                 playChime = playChime,
                 vibrate = vibrate,
+                notifications = notifications,
+                notificationTitle = notificationTitle,
+                notificationText = notificationText,
             )
         }
     }
 
     /**
-     * Triggers a ~30-second chime + pulsing alarm vibration AND suspends until the 30-second
-     * alert finishes or is silenced via [stopAlarm].
+     * Triggers the reminder alert AND suspends until it finishes or is silenced via [stopAlarm].
      *
      * Suspending here is critical when invoked from a background `@LightJob`: WorkManager keeps
      * the device's partial wake lock held only while `doWork()` is actively running.
@@ -92,20 +109,30 @@ object ReminderAlarmController {
         filesDir: File,
         playChime: Boolean = true,
         vibrate: Boolean = true,
+        notifications: LightNotifications? = null,
+        notificationTitle: String = "Time to Journal",
+        notificationText: String = "Take a quiet moment for your daily reflection.",
     ) {
         releasePlayerAndVibrator()
-        if (!playChime && !vibrate) return
+        if (!playChime && !vibrate && notifications == null) return
 
         _isRinging.value = true
 
-        // 1. Start 30-second pulsing Alarm vibration (works while screen is off when vibrator is attached)
-        if (vibrate) {
+        // 1. Always post a real LightOS system notification first — guarantees lock-screen
+        //    indicator + native system buzz even when Android cold-started the background worker!
+        if (notifications != null) {
+            postNotificationSafe(notifications, notificationTitle, notificationText)
+        }
+
+        // 2. If vibrator is attached (process warm), fire the 30-second Alarm-channel waveform
+        val vibrator = latestVibrator
+        if (vibrate && vibrator != null) {
             runCatching {
-                latestVibrator?.vibrate(thirtySecondBuzzWaveform, LightVibrationUsage.Alarm)
+                vibrator.vibrate(thirtySecondBuzzWaveform, LightVibrationUsage.Alarm)
             }
         }
 
-        // 2. Start 30-second Alarm-channel chime via zero-Context MediaPlayer
+        // 3. Start 30-second Alarm-channel chime via zero-Context MediaPlayer
         if (playChime) {
             val wavFile = withContext(Dispatchers.IO) {
                 WellnessAudioSynth.ensureReminderAlarm30sWav(filesDir)
@@ -132,22 +159,60 @@ object ReminderAlarmController {
             }
         }
 
-        // Keep WorkManager's wake lock alive for the full 30-second alert (or until silenced)
-        val deadlineMs = System.currentTimeMillis() + ALERT_DURATION_MS + 500L
+        // 4. Cold-process screen-off vibration fallback: if LightActivity wasn't alive
+        //    (vibrator == null) and Buzz is enabled, pulse LightOS's system notification 2 more
+        //    times (~4.5s apart) so the user clearly feels the buzzes in their pocket!
+        val needsColdNotifPulses = vibrate && vibrator == null && notifications != null
+        val startMs = System.currentTimeMillis()
+        var pulsesRemaining = if (needsColdNotifPulses) 2 else 0
+        var nextPulseAtMs = startMs + 4_500L
+
+        val holdDurationMs = if (playChime || vibrator != null) {
+            ALERT_DURATION_MS + 500L
+        } else if (needsColdNotifPulses) {
+            10_500L
+        } else {
+            1_000L
+        }
+        val deadlineMs = startMs + holdDurationMs
+
         while (_isRinging.value && System.currentTimeMillis() < deadlineMs) {
+            if (pulsesRemaining > 0 && System.currentTimeMillis() >= nextPulseAtMs) {
+                if (notifications != null) {
+                    runCatching { notifications.cancel() }
+                    delay(200L)
+                    if (_isRinging.value) {
+                        postNotificationSafe(notifications, notificationTitle, notificationText)
+                    }
+                }
+                pulsesRemaining--
+                nextPulseAtMs = System.currentTimeMillis() + 4_500L
+            }
             delay(250L)
         }
         releasePlayerAndVibrator()
     }
 
     /**
-     * Immediately silences both the reminder chime and alarm vibration.
-     * Called automatically whenever the user opens Journal.
+     * Immediately silences both the reminder chime and alarm vibration, and optionally
+     * clears the LightOS lock-screen notification when the user opens Journal.
      */
-    fun stopAlarm() {
+    fun stopAlarm(notifications: LightNotifications? = null) {
         activeAlertJob?.cancel()
         activeAlertJob = null
         releasePlayerAndVibrator()
+        if (notifications != null) {
+            runCatching { notifications.cancel() }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun postNotificationSafe(
+        notifications: LightNotifications,
+        title: String,
+        text: String,
+    ) {
+        runCatching { notifications.post(title, text) }
     }
 
     private fun releasePlayerAndVibrator() {

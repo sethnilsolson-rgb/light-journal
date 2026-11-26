@@ -11,12 +11,16 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
 import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.UUID
 
 private data class MultipartPart(
     val fieldName: String,
@@ -119,17 +123,42 @@ class WifiJournalServer(
             when {
                 method == "GET" && (path == "/" || path == "/index.html") -> {
                     val settings = repository.getSettings()
+                    val summary = repository.getBackupSummary()
                     val hasKey = TranscriptionService.isConfigured(settings)
                     val statusLine = if (hasKey) {
                         "Configured (${TranscriptionProvider.fromId(settings.transcriptionProvider).label}: ${TranscriptionService.maskApiKey(settings.transcriptionApiKey)})"
                     } else {
                         "Not configured"
                     }
+                    val sizeMb = String.format(Locale.US, "%.1f MB", summary.totalMediaBytes / (1024.0 * 1024.0))
+                    val backupSummaryLine = "${summary.entryCount} entries &middot; ${summary.photoCount} photos &middot; ${summary.audioCount} voice memos ($sizeMb media)"
                     val html = PAGE_HTML
+                        .replace("__BACKUP_SUMMARY__", backupSummaryLine)
                         .replace("__TRANSCRIPTION_STATUS__", statusLine)
                         .replace("__SELECTED_PROVIDER__", TranscriptionProvider.fromId(settings.transcriptionProvider).id)
                         .replace("__AUTO_TRANSCRIBE_CHECKED__", if (hasKey) "checked" else "")
                     sendResponse(output, 200, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                }
+                method == "GET" && path == "/export/zip" -> {
+                    val entries = repository.getAllEntries()
+                    val dateTag = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(System.currentTimeMillis())
+                    val tmpZip = File(repository.rootFilesDir, "tmp_backup_${UUID.randomUUID().toString().take(8)}.zip")
+                    try {
+                        JournalImportParser.exportFullBackupZip(
+                            entries = entries,
+                            photosDir = repository.photosDir,
+                            audioDir = repository.audioDir,
+                            outputFile = tmpZip,
+                        )
+                        sendFileDownload(
+                            output = output,
+                            fileName = "LightJournal-FullBackup-$dateTag.zip",
+                            contentType = "application/zip",
+                            file = tmpZip,
+                        )
+                    } finally {
+                        runCatching { tmpZip.delete() }
+                    }
                 }
                 method == "GET" && path == "/export/json" -> {
                     val entries = repository.getAllEntries()
@@ -524,6 +553,24 @@ class WifiJournalServer(
         output.flush()
     }
 
+    private fun sendFileDownload(output: OutputStream, fileName: String, contentType: String, file: File) {
+        val header = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: $contentType\r\n" +
+            "Content-Disposition: attachment; filename=\"$fileName\"\r\n" +
+            "Content-Length: ${file.length()}\r\n" +
+            "Connection: close\r\n\r\n"
+        output.write(header.toByteArray(Charsets.US_ASCII))
+        FileInputStream(file).use { fis ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val read = fis.read(buf)
+                if (read <= 0) break
+                output.write(buf, 0, read)
+            }
+        }
+        output.flush()
+    }
+
     private fun findLocalIpv4Address(): String? {
         val interfaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }.getOrDefault(emptyList())
         for (iface in interfaces) {
@@ -561,18 +608,28 @@ class WifiJournalServer(
 </head>
 <body>
   <h1>Light Journal</h1>
-  <div class="sub">Transfer journals, voice memos, notebook photos, or set a transcription key over local Wi-Fi.</div>
+  <div class="sub">Back up everything (entries + photos + voice memos) or transfer files over local Wi-Fi.</div>
 
   <div class="card">
-    <h2>1. Import Day One (.zip / .json) or Notes (.md / .txt)</h2>
-    <p class="sub" style="margin-bottom:10px;">Imports entries, embedded photos, and Day One audio recordings.</p>
+    <h2>1. Export Complete Backup (Recommended)</h2>
+    <p class="sub" style="margin-bottom:10px;"><strong>__BACKUP_SUMMARY__</strong><br/>Downloads one clean <code>.zip</code> containing formatted Markdown (<code>Journal.md</code> + per-entry <code>entries/*.md</code>), all <code>photos/</code>, all <code>audio/</code> voice memos, and a lossless <code>LightJournal-Backup.json</code> that can be re-imported right back into Journal.</p>
+    <a class="btn" href="/export/zip">Download Complete Backup (.zip)</a>
+    <div style="margin-top:10px;">
+      <a class="btn sec" href="/export/json">Text JSON Only</a>
+      <a class="btn sec" href="/export/markdown">Markdown Only</a>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>2. Import Backup, Day One (.zip / .json), or Notes (.md / .txt)</h2>
+    <p class="sub" style="margin-bottom:10px;">Restores Light Journal Full Backup <code>.zip</code> archives (entries, photos &amp; voice memos) as well as Day One exports and Markdown/text notes.</p>
     <input type="file" id="journalFiles" multiple accept=".zip,.json,.md,.txt,.m4a,.mp3,.wav,.aac,.ogg" />
     <button onclick="uploadJournal()">Import Files</button>
     <div id="journalStatus" class="status"></div>
   </div>
 
   <div class="card">
-    <h2>2. Import Previous Voice Memos</h2>
+    <h2>3. Import Previous Voice Memos</h2>
     <p class="sub" style="margin-bottom:10px;">Upload .m4a, .mp3, .wav, .aac, or .ogg memos. Filenames with YYYY-MM-DD auto-date.</p>
     <input type="text" id="vTitle" placeholder="Entry title (optional — blank imports each file separately)" />
     <input type="date" id="vDate" />
@@ -584,7 +641,7 @@ class WifiJournalServer(
   </div>
 
   <div class="card">
-    <h2>3. Batch Physical Journal Photos (Auto-Transcribe &amp; Auto-Date)</h2>
+    <h2>4. Batch Physical Journal Photos (Auto-Transcribe &amp; Auto-Date)</h2>
     <p class="sub" style="margin-bottom:10px;">Select 1 or 50+ notebook page photos at once. With Auto-Transcribe checked, each page is transcribed immediately, dated from the handwritten date on the page, and added to your phone's Review Queue.</p>
     <label style="display:flex;align-items:center;gap:8px;margin:8px 0 12px;cursor:pointer;">
       <input type="checkbox" id="pAutoTranscribe" __AUTO_TRANSCRIBE_CHECKED__ style="width:auto;margin:0;" onchange="toggleManualPhotoFields()" />
@@ -602,7 +659,7 @@ class WifiJournalServer(
   </div>
 
   <div class="card">
-    <h2>4. Voice &amp; Handwriting Transcription Key</h2>
+    <h2>5. Voice &amp; Handwriting Transcription Key</h2>
     <p class="sub" style="margin-bottom:10px;">Status: <strong id="tCurrent">__TRANSCRIPTION_STATUS__</strong><br/>Stored only on your Light Phone. Gemini (aistudio.google.com) offers a free tier and transcribes both voice memos and handwritten notebook photos.</p>
     <select id="tProvider">
       <option value="GEMINI">Google Gemini (3.8 Flash+)</option>
@@ -611,12 +668,6 @@ class WifiJournalServer(
     <input type="password" id="tKey" placeholder="Paste API key (leave blank + Save to clear)" />
     <button onclick="saveTranscription()">Save Key to Phone</button>
     <div id="tStatus" class="status"></div>
-  </div>
-
-  <div class="card">
-    <h2>5. Export Backup</h2>
-    <a class="btn sec" href="/export/json">Download JSON</a>
-    <a class="btn sec" href="/export/markdown">Download Markdown</a>
   </div>
 
 <script>

@@ -106,7 +106,7 @@ class HomeViewModel(
             appliedDefaultOledDark = true
             LightThemeController.setDarkTheme()
         }
-        ReminderAlarmController.stopAlarm()
+        ReminderAlarmController.stopAlarm(lightContext.notifications)
         PhotoTranscriptionQueue.ensureLoaded(repository)
         refresh()
     }

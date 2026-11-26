@@ -1,14 +1,16 @@
 [tool]
 id = "com.setholson.journal"
 label = "Journal"
-versionCode = 9
-versionName = "1.4.1"
+versionCode = 10
+versionName = "1.4.2"
 permissions = [
     "android.permission.INTERNET",
     "android.permission.ACCESS_NETWORK_STATE",
     "android.permission.READ_MEDIA_IMAGES",
     "android.permission.RECORD_AUDIO",
     "android.permission.VIBRATE",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.WAKE_LOCK",
 ]
 capabilities = ["detached-audio"]
 # for the LightOS emulator, use the line below and build with -DlightSdk.allowAltServerPackage=true

@@ -11,6 +11,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.file.Files
 import java.util.Calendar
 import java.util.zip.ZipEntry
@@ -494,5 +495,126 @@ class JournalTest {
         assertEquals("2024-03-05", com.setholson.journal.data.TranscriptionService.extractDateIsoFromText("Mar 5, 24"))
         assertEquals("2022-11-28", com.setholson.journal.data.TranscriptionService.extractDateIsoFromText("11/28/2022"))
         assertEquals("2021-07-04", com.setholson.journal.data.TranscriptionService.extractDateIsoFromText("4 July 2021"))
+    }
+
+    @Test
+    fun fullBackupZip_exportsEntriesPhotosAndAudioAndRoundTripsCleanly() {
+        val tempRoot = Files.createTempDirectory("journal_full_backup_test").toFile()
+        try {
+            val photosDir = File(tempRoot, "photos").apply { mkdirs() }
+            val audioDir = File(tempRoot, "audio").apply { mkdirs() }
+            val photoBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 3, 4)
+            val audioBytes = byteArrayOf(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70)
+            File(photosDir, "photo_1.jpg").writeBytes(photoBytes)
+            File(audioDir, "memo_1.m4a").writeBytes(audioBytes)
+
+            val epoch = com.setholson.journal.data.JournalImportParser.parseDateIsoToEpoch("2026-11-20", 8, 30)!!
+            val entry = com.setholson.journal.model.JournalEntry(
+                id = 7L,
+                externalId = "lj_test_7",
+                createdAtEpochMs = epoch,
+                updatedAtEpochMs = epoch,
+                year = 2026,
+                month = 11,
+                dayOfMonth = 20,
+                title = "Morning Canyon Walk",
+                body = "Crisp air and bright golden leaves.",
+                mood = com.setholson.journal.model.JournalMood.GRATEFUL,
+                tags = listOf("gratitude", "outdoors"),
+                locationName = "Provo Canyon",
+                weatherSummary = "48°F Clear",
+                photoFiles = listOf("photo_1.jpg"),
+                audioFiles = listOf("memo_1.m4a"),
+                starred = true,
+            )
+
+            val zipFile = File(tempRoot, "LightJournal-FullBackup-2026-11-20.zip")
+            com.setholson.journal.data.JournalImportParser.exportFullBackupZip(
+                entries = listOf(entry),
+                photosDir = photosDir,
+                audioDir = audioDir,
+                outputFile = zipFile,
+            )
+            assertTrue(zipFile.exists() && zipFile.length() > 100L)
+
+            // Inspect ZIP contents
+            val zipEntries = mutableMapOf<String, ByteArray>()
+            java.util.zip.ZipInputStream(zipFile.inputStream()).use { zis ->
+                var ze = zis.nextEntry
+                while (ze != null) {
+                    zipEntries[ze.name] = zis.readBytes()
+                    zis.closeEntry()
+                    ze = zis.nextEntry
+                }
+            }
+            assertTrue("README.txt" in zipEntries)
+            assertTrue("LightJournal-Backup.json" in zipEntries)
+            assertTrue("Journal.md" in zipEntries)
+            val entryMdPath = zipEntries.keys.firstOrNull { it.startsWith("entries/2026-11-20_") && it.endsWith(".md") }
+            val archivedPhotoPath = zipEntries.keys.firstOrNull { it.startsWith("photos/2026-11-20_") && it.endsWith(".jpg") }
+            val archivedAudioPath = zipEntries.keys.firstOrNull { it.startsWith("audio/2026-11-20_") && it.endsWith(".m4a") }
+            assertTrue(entryMdPath != null)
+            assertTrue(archivedPhotoPath != null)
+            assertTrue(archivedAudioPath != null)
+
+            val entryMdText = zipEntries[entryMdPath]!!.toString(Charsets.UTF_8)
+            assertTrue(entryMdText.contains("title: \"Morning Canyon Walk\""))
+            assertTrue(entryMdText.contains("![Photo 1](../$archivedPhotoPath)"))
+            assertTrue(entryMdText.contains("[Voice Memo 1](../$archivedAudioPath)"))
+
+            val bookMdText = zipEntries["Journal.md"]!!.toString(Charsets.UTF_8)
+            assertTrue(bookMdText.contains("![Photo 1]($archivedPhotoPath)"))
+            assertTrue(bookMdText.contains("[Voice Memo 1]($archivedAudioPath)"))
+
+            // Round-trip re-import into fresh directories — must restore 1 entry (NO duplicate MD entries!) + 1 photo + 1 audio
+            val restorePhotos = File(tempRoot, "restore_photos").apply { mkdirs() }
+            val restoreAudio = File(tempRoot, "restore_audio").apply { mkdirs() }
+            val restored = com.setholson.journal.data.JournalImportParser.parseZipExport(
+                zipBytes = zipFile.readBytes(),
+                photosDir = restorePhotos,
+                audioDir = restoreAudio,
+            )
+            assertEquals("Light Journal Backup ZIP", restored.sourceLabel)
+            assertEquals(1, restored.entries.size)
+            assertEquals(1, restored.extractedPhotoCount)
+            assertEquals(1, restored.extractedAudioCount)
+            val restoredEntry = restored.entries.single()
+            assertEquals("Morning Canyon Walk", restoredEntry.title)
+            assertEquals("Crisp air and bright golden leaves.", restoredEntry.body)
+            assertEquals(1, restoredEntry.photoFiles.size)
+            assertEquals(1, restoredEntry.audioFiles.size)
+            assertTrue(File(restorePhotos, restoredEntry.photoFiles.single()).readBytes().contentEquals(photoBytes))
+            assertTrue(File(restoreAudio, restoredEntry.audioFiles.single()).readBytes().contentEquals(audioBytes))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun evaluateDueReminders_handlesDozeDelayAcrossMidnightAndAvoidsDoubleFire() {
+        val lateNight = com.setholson.journal.model.JournalSettings(
+            journalReminderEnabled = true,
+            journalReminderHour = 23,
+            journalReminderMinute = 15,
+            lastJournalReminderDate = "2026-11-24",
+        )
+        // Phone wakes from Doze at 12:10 AM on Nov 26 (55 min after Nov 25 11:15 PM target)
+        val afterMidnight = com.setholson.journal.data.evaluateDueReminders(
+            settings = lateNight,
+            nowMinutesOfDay = 10,
+            todayIso = "2026-11-26",
+            yesterdayIso = "2026-11-25",
+        )
+        assertTrue(afterMidnight.journalDue)
+        assertEquals("2026-11-25", afterMidnight.updatedSettings.lastJournalReminderDate)
+
+        // Running again 15 min later on Nov 26 at 12:25 AM must NOT double-fire
+        val repeatCheck = com.setholson.journal.data.evaluateDueReminders(
+            settings = afterMidnight.updatedSettings,
+            nowMinutesOfDay = 25,
+            todayIso = "2026-11-26",
+            yesterdayIso = "2026-11-25",
+        )
+        assertEquals(false, repeatCheck.journalDue)
     }
 }

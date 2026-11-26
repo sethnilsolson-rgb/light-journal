@@ -4,6 +4,7 @@ import com.setholson.journal.model.JournalSettings
 import com.thelightphone.sdk.LightJob
 import com.thelightphone.sdk.LightJobHandler
 import com.thelightphone.sdk.LightJobResult
+import com.thelightphone.sdk.LightJobState
 import com.thelightphone.sdk.LightWork
 import com.thelightphone.sdk.SealedLightContext
 import java.util.Calendar
@@ -26,38 +27,55 @@ data class DueReminderEvaluation(
 /**
  * Evaluates whether scheduled daily Journal and/or Meditation reminders should fire now.
  *
- * Uses a 3-hour grace window `[target, target + 180 min]` so:
- * - If Android Doze delays WorkManager by 15–45 minutes while the screen is off, the
- *   reminder still fires reliably once the phone wakes briefly.
+ * Uses a 4-hour grace window `[target, target + 240 min]` (including midnight wraparound for
+ * late-evening reminders delayed past 12:00 AM by Android Doze) so:
+ * - If Android Doze delays WorkManager while the screen is off, the reminder still fires
+ *   reliably on the next maintenance wakeup.
  * - If the user enables an 8:00 AM reminder at 9:00 PM, it will NOT falsely fire at 9:00 PM.
- * - Each reminder fires at most once per calendar date (`lastJournalReminderDate` /
+ * - Each reminder fires at most once per scheduled calendar date (`lastJournalReminderDate` /
  *   `lastMeditationReminderDate`).
  */
 fun evaluateDueReminders(
     settings: JournalSettings,
     nowMinutesOfDay: Int,
     todayIso: String,
-    graceWindowMinutes: Int = 180,
+    yesterdayIso: String? = null,
+    graceWindowMinutes: Int = 240,
 ): DueReminderEvaluation {
     var next = settings
     var journalDue = false
     var meditationDue = false
 
-    if (settings.journalReminderEnabled && settings.lastJournalReminderDate != todayIso) {
+    fun matchedDateKey(targetMinutes: Int, lastFiredDate: String): String? {
+        val elapsedToday = nowMinutesOfDay - targetMinutes
+        if (elapsedToday in 0..graceWindowMinutes && lastFiredDate != todayIso) {
+            return todayIso
+        }
+        // Midnight wraparound: e.g. 11:15 PM reminder delayed by Doze to 12:10 AM
+        if (yesterdayIso != null && lastFiredDate != yesterdayIso) {
+            val elapsedFromYesterday = (nowMinutesOfDay + 1440) - targetMinutes
+            if (elapsedFromYesterday in 0..graceWindowMinutes) {
+                return yesterdayIso
+            }
+        }
+        return null
+    }
+
+    if (settings.journalReminderEnabled) {
         val target = settings.journalReminderHour * 60 + settings.journalReminderMinute
-        val elapsed = nowMinutesOfDay - target
-        if (elapsed in 0..graceWindowMinutes) {
+        val fireDate = matchedDateKey(target, settings.lastJournalReminderDate)
+        if (fireDate != null) {
             journalDue = true
-            next = next.copy(lastJournalReminderDate = todayIso)
+            next = next.copy(lastJournalReminderDate = fireDate)
         }
     }
 
-    if (settings.meditationReminderEnabled && settings.lastMeditationReminderDate != todayIso) {
+    if (settings.meditationReminderEnabled) {
         val target = settings.meditationReminderHour * 60 + settings.meditationReminderMinute
-        val elapsed = nowMinutesOfDay - target
-        if (elapsed in 0..graceWindowMinutes) {
+        val fireDate = matchedDateKey(target, settings.lastMeditationReminderDate)
+        if (fireDate != null) {
             meditationDue = true
-            next = next.copy(lastMeditationReminderDate = todayIso)
+            next = next.copy(lastMeditationReminderDate = fireDate)
         }
     }
 
@@ -85,9 +103,16 @@ val journalReminderJobHandler: LightJobHandler = { ctx, _ ->
         val settings = repo.getSettings()
         val now = Calendar.getInstance()
         val todayIso = JournalRepository.dateIsoOf(now)
+        val yesterdayCal = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+        val yesterdayIso = JournalRepository.dateIsoOf(yesterdayCal)
         val nowMinutes = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE)
 
-        val eval = evaluateDueReminders(settings, nowMinutes, todayIso)
+        val eval = evaluateDueReminders(
+            settings = settings,
+            nowMinutesOfDay = nowMinutes,
+            todayIso = todayIso,
+            yesterdayIso = yesterdayIso,
+        )
         if (eval.anyDue) {
             val prompt = JournalPrompts.promptForDate(
                 now.get(Calendar.YEAR),
@@ -120,12 +145,15 @@ val journalReminderJobHandler: LightJobHandler = { ctx, _ ->
                 ),
             )
 
-            // Suspend while playing ~30s gentle alarm chime + pulsing alarm vibration so
-            // WorkManager holds the partial wake lock for the full 30s while the phone is off.
+            // Fire LightOS system notification (guaranteed screen-off buzz even from cold worker)
+            // + Alarm-channel chime/haptics while holding WorkManager's partial wake lock.
             ReminderAlarmController.triggerReminderAlertAndWait(
                 filesDir = ctx.filesDir,
                 playChime = settings.meditationChimeSound,
                 vibrate = settings.meditationVibrate,
+                notifications = ctx.notifications,
+                notificationTitle = title,
+                notificationText = text,
             )
         }
     }
@@ -137,9 +165,24 @@ object JournalReminderScheduler {
      * Schedules a lightweight 15-minute periodic WorkManager check (persisted across
      * screen-off and device reboots) ONLY when at least one daily reminder is enabled.
      * Cancels all background work immediately when both reminders are OFF (zero battery drain).
+     *
+     * When [forceUpdate] is false, skips re-enqueuing if the periodic job is already
+     * scheduled/running so routine screen refreshes never perturb the timer cadence.
      */
-    fun sync(lightContext: SealedLightContext, settings: JournalSettings) {
+    suspend fun sync(
+        lightContext: SealedLightContext,
+        settings: JournalSettings,
+        forceUpdate: Boolean = false,
+    ) {
         if (settings.journalReminderEnabled || settings.meditationReminderEnabled) {
+            if (!forceUpdate) {
+                val state = runCatching {
+                    LightWork.getState(lightContext, JOURNAL_REMINDER_JOB_KEY)
+                }.getOrNull()
+                if (state is LightJobState.Enqueued || state is LightJobState.Running) {
+                    return
+                }
+            }
             LightWork.enqueuePeriodic(
                 lightContext = lightContext,
                 jobKey = JOURNAL_REMINDER_JOB_KEY,

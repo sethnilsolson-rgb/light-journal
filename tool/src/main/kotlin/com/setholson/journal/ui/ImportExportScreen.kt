@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
+import com.setholson.journal.data.BackupSummary
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.PhotoTranscriptionQueue
 import com.setholson.journal.data.TranscriptionService
@@ -80,6 +81,9 @@ class ImportExportViewModel(
     private val _hasTranscriptionKey = MutableStateFlow(false)
     val hasTranscriptionKey: StateFlow<Boolean> = _hasTranscriptionKey.asStateFlow()
 
+    private val _backupSummary = MutableStateFlow(BackupSummary())
+    val backupSummary: StateFlow<BackupSummary> = _backupSummary.asStateFlow()
+
     val pendingTranscriptions: StateFlow<List<PendingTranscription>> = PhotoTranscriptionQueue.items
     val isQueueProcessing: StateFlow<Boolean> = PhotoTranscriptionQueue.isProcessing
 
@@ -88,6 +92,7 @@ class ImportExportViewModel(
         PhotoTranscriptionQueue.ensureLoaded(repository)
         viewModelScope.launch {
             _hasTranscriptionKey.value = TranscriptionService.isConfigured(repository.getSettings())
+            _backupSummary.value = repository.getBackupSummary()
         }
     }
 
@@ -250,13 +255,15 @@ class ImportExportScreen(
         val albumImages by viewModel.albumImages.collectAsState()
         val selectedIds by viewModel.selectedImageIds.collectAsState()
         val hasTranscriptionKey by viewModel.hasTranscriptionKey.collectAsState()
+        val backupSummary by viewModel.backupSummary.collectAsState()
         val pendingTranscriptions by viewModel.pendingTranscriptions.collectAsState()
         val isQueueProcessing by viewModel.isQueueProcessing.collectAsState()
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
             val bg = LightThemeTokens.colors.background
-            val sidePad = 1.5f.gridUnitsAsDp()
+            val startPad = 10.dp
+            val sidePad = 4.dp
 
             Box(
                 modifier = Modifier
@@ -272,7 +279,7 @@ class ImportExportScreen(
                             icon = LightIcons.BACK,
                             onClick = { goBack() },
                         ),
-                        center = LightTopBarCenter.Text("Import"),
+                        center = LightTopBarCenter.Text("Backup & Import"),
                         modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                     )
 
@@ -280,7 +287,7 @@ class ImportExportScreen(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .padding(start = sidePad),
+                            .padding(start = startPad),
                     ) {
                         Spacer(modifier = Modifier.height(6.dp))
 
@@ -328,12 +335,13 @@ class ImportExportScreen(
                         }
 
                         LightText(
-                            text = "WI-FI TRANSFER",
+                            text = "WI-FI BACKUP & TRANSFER",
                             variant = LightTextVariant.Detail,
                             lighten = true,
                             modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
                         )
 
+                        val mediaMb = String.format(java.util.Locale.US, "%.1f MB", backupSummary.totalMediaBytes / (1024.0 * 1024.0))
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -341,9 +349,18 @@ class ImportExportScreen(
                                 .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
                                 .padding(12.dp),
                         ) {
+                            LightText(
+                                text = "${backupSummary.entryCount} entries · ${backupSummary.photoCount} photos · ${backupSummary.audioCount} memos ($mediaMb)",
+                                variant = LightTextVariant.Detail,
+                                modifier = Modifier.padding(bottom = 6.dp),
+                            )
                             if (serverUrl != null) {
-                                LightText(text = "Open on same Wi-Fi:", variant = LightTextVariant.Detail, lighten = true)
-                                Spacer(modifier = Modifier.height(4.dp))
+                                LightText(
+                                    text = "Open in your computer browser on the same Wi-Fi to download Complete Backup (.zip) or upload files:",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
                                 Text(
                                     text = serverUrl!!,
                                     fontSize = 18.sp,
@@ -363,7 +380,7 @@ class ImportExportScreen(
                                 }
                             } else {
                                 LightText(
-                                    text = "Day One, notes, voice memos, photos, backups & transcription key.",
+                                    text = "1-click Complete Backup (.zip with Markdown, photos & voice memos), imports, and transcription key.",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                 )
@@ -377,7 +394,7 @@ class ImportExportScreen(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = "Start Server",
+                                        text = "Start Backup & Transfer",
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = bg,
