@@ -198,11 +198,27 @@ class TranscriptionReviewScreen(
 ) : LightScreen<Unit, TranscriptionReviewViewModel>(sealedActivity) {
 
     private val repository = JournalRepository.open(lightContext)
+    private val isForegroundFlow = MutableStateFlow(true)
 
     override val viewModelClass: Class<TranscriptionReviewViewModel>
         get() = TranscriptionReviewViewModel::class.java
 
     override fun createViewModel() = TranscriptionReviewViewModel(repository)
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     @Composable
     override fun Content() {
@@ -213,6 +229,7 @@ class TranscriptionReviewScreen(
         val showQueueList by viewModel.showQueueList.collectAsState()
         val statusBanner by viewModel.statusBanner.collectAsState()
         val confirmAllPrompt by viewModel.confirmAllPrompt.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
 
         val keyboardOptionsFlow = rememberKeyboardOptions()
         var editOverlay by remember { mutableStateOf(ReviewEditOverlay.NONE) }
@@ -257,6 +274,7 @@ class TranscriptionReviewScreen(
                             state = bodyState,
                             keyboardOptionsFlow = keyboardOptionsFlow,
                             vibrator = sealedActivity.vibrator,
+                            isForeground = isForeground,
                             onSave = { updated ->
                                 viewModel.saveDraft(activeItem, activeItem.detectedDateIso, activeItem.title, updated)
                                 editOverlay = ReviewEditOverlay.NONE
@@ -285,6 +303,7 @@ class TranscriptionReviewScreen(
                             onBack = { editOverlay = ReviewEditOverlay.NONE },
                             placeholder = "2024-10-14",
                             editorKey = "review-date-${activeItem.id}",
+                            isForeground = isForeground,
                         )
                     }
 
@@ -306,6 +325,7 @@ class TranscriptionReviewScreen(
                             placeholder = "Title",
                             initialCaps = true,
                             editorKey = "review-title-${activeItem.id}",
+                            isForeground = isForeground,
                         )
                     }
 
@@ -888,6 +908,7 @@ private fun SplitPhotoBodyEditor(
     state: TextFieldState,
     keyboardOptionsFlow: StateFlow<KeyboardOptions>,
     vibrator: LightVibrator,
+    isForeground: Boolean = true,
     onSave: (String) -> Unit,
     onBack: (String) -> Unit,
 ) {
@@ -914,7 +935,11 @@ private fun SplitPhotoBodyEditor(
     var cursorVisible by remember { mutableStateOf(true) }
     var fullPhoto by remember { mutableStateOf(false) }
 
-    LaunchedEffect(textStr, cursorIndex) {
+    LaunchedEffect(textStr, cursorIndex, isForeground) {
+        if (!isForeground) {
+            cursorVisible = false
+            return@LaunchedEffect
+        }
         cursorVisible = true
         while (true) {
             delay(550L)

@@ -388,8 +388,10 @@ class EntryEditorViewModel(
         elapsedJob?.cancel()
         elapsedJob = viewModelScope.launch {
             while (isActive && _recorderPhase.value == VoiceRecorderPhase.RECORDING) {
-                _recordElapsedMs.value = SystemClock.elapsedRealtime() - recordingStartedAtMs
-                delay(100L)
+                val elapsed = SystemClock.elapsedRealtime() - recordingStartedAtMs
+                _recordElapsedMs.value = elapsed
+                val nextSecondDelay = (1000L - (elapsed % 1000L) + 20L).coerceIn(200L, 1020L)
+                delay(nextSecondDelay)
             }
         }
     }
@@ -610,9 +612,25 @@ class EntryEditorScreen(
 ) : LightScreen<Unit, EntryEditorViewModel>(sealedActivity) {
 
     private val repository = JournalRepository.open(lightContext)
+    private val isForegroundFlow = MutableStateFlow(true)
 
     override val viewModelClass: Class<EntryEditorViewModel>
         get() = EntryEditorViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel(): EntryEditorViewModel {
         ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
@@ -646,6 +664,7 @@ class EntryEditorScreen(
         val playerIsPlaying by viewModel.playerIsPlaying.collectAsState()
         val playerPositionMs by viewModel.playerPositionMs.collectAsState()
         val playerDurationMs by viewModel.playerDurationMs.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
 
         val textFieldState = rememberTextFieldState("")
         val keyboardOptionsFlow = rememberKeyboardOptions()
@@ -700,6 +719,7 @@ class EntryEditorScreen(
                         onSave = { text -> viewModel.submitField(text) },
                         onBack = { text -> viewModel.submitField(text) },
                         editorKey = "journal-body-${draft.id}",
+                        isForeground = isForeground,
                     )
                 } else if (currentField != null) {
                     val (title, placeholder, caps) = when (currentField) {
@@ -721,6 +741,7 @@ class EntryEditorScreen(
                         onSubmit = { text -> viewModel.submitField(text) },
                         onBack = { viewModel.closeField() },
                         editorKey = "journal-field-${currentField.name}",
+                        isForeground = isForeground,
                     )
                 } else {
                     Column(modifier = Modifier.fillMaxSize()) {

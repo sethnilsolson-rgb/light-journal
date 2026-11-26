@@ -183,8 +183,25 @@ class SettingsScreen(
 
     private val repository = JournalRepository.open(lightContext)
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
     override val viewModelClass: Class<SettingsViewModel>
         get() = SettingsViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel(): SettingsViewModel {
         ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
@@ -200,6 +217,7 @@ class SettingsScreen(
         val cityResults by viewModel.cityResults.collectAsState()
         val cityStatus by viewModel.cityStatus.collectAsState()
         val transcriptionStatus by viewModel.transcriptionStatus.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val isDark = LightThemeController.isDarkTheme
 
         val textFieldState = rememberTextFieldState("")
@@ -229,6 +247,7 @@ class SettingsScreen(
                             onSubmit = { text -> viewModel.searchCity(text) },
                             onBack = { viewModel.closeEditor() },
                             editorKey = "settings-city",
+                            isForeground = isForeground,
                         )
                     }
                     SettingsEditorMode.API_KEY -> {
@@ -243,6 +262,7 @@ class SettingsScreen(
                             onSubmit = { text -> viewModel.saveApiKey(text) },
                             onBack = { viewModel.closeEditor() },
                             editorKey = "settings-apikey",
+                            isForeground = isForeground,
                         )
                     }
                     null -> {

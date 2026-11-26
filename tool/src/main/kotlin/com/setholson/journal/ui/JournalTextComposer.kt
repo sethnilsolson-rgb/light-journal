@@ -304,6 +304,7 @@ fun JournalNotesComposer(
     promptHint: String = "",
     placeholder: String = "Write\u2026",
     editorKey: Any = "notes-body",
+    isForeground: Boolean = true,
 ) {
     val colors = LightThemeTokens.colors
     val content = colors.content
@@ -340,7 +341,11 @@ fun JournalNotesComposer(
     var viewportHeightPx by remember { mutableIntStateOf(0) }
     var cursorVisible by remember { mutableStateOf(true) }
 
-    LaunchedEffect(textStr, cursorIndex) {
+    LaunchedEffect(textStr, cursorIndex, isForeground) {
+        if (!isForeground) {
+            cursorVisible = false
+            return@LaunchedEffect
+        }
         cursorVisible = true
         while (true) {
             delay(550L)
@@ -570,6 +575,7 @@ fun JournalCenteredInputComposer(
     placeholder: String = "",
     initialCaps: Boolean = false,
     editorKey: Any = title,
+    isForeground: Boolean = true,
 ) {
     val colors = LightThemeTokens.colors
     val content = colors.content
@@ -594,7 +600,11 @@ fun JournalCenteredInputComposer(
     var viewportWidthPx by remember { mutableIntStateOf(0) }
     var cursorVisible by remember { mutableStateOf(true) }
 
-    LaunchedEffect(textStr, cursorIndex) {
+    LaunchedEffect(textStr, cursorIndex, isForeground) {
+        if (!isForeground) {
+            cursorVisible = false
+            return@LaunchedEffect
+        }
         cursorVisible = true
         while (true) {
             delay(550L)

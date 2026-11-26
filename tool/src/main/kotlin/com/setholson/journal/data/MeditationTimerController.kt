@@ -476,7 +476,7 @@ object MeditationTimerController {
             }
 
             var startedPlaying = detachedPlayer.isPlaying.value
-            var pausedStreak = 0
+            var pausedSinceMs = 0L
             val practiceTotalSec = (totalTimelineSec - activeCountdownSec).coerceAtLeast(0)
 
             try {
@@ -518,22 +518,25 @@ object MeditationTimerController {
 
                     // Tolerate brief buffer transitions between 60s chunks without falsely stopping.
                     if (startedPlaying && !playing) {
-                        pausedStreak++
-                        if (pausedStreak >= 14) { // ~3.5s continuous non-playing -> externally paused
+                        if (pausedSinceMs == 0L) pausedSinceMs = nowMs
+                        if (nowMs - pausedSinceMs >= 3_500L) {
                             _isRunning.value = false
                             break
                         }
                     } else {
-                        pausedStreak = 0
+                        pausedSinceMs = 0L
                     }
 
-                    // Sleep tightly right before the next cue boundary for crisp haptic timing
+                    // Align sleep to the next whole-second display flip or next haptic cue boundary
+                    // (cuts wakeups by ~75% vs fixed 250ms polling while keeping haptic timing crisp).
                     val nextCueMs = if (nextSliceIdx < timeline.size) {
                         timeline[nextSliceIdx].startSec * 1000L - elapsedMs
                     } else {
-                        250L
+                        totalTimelineSec * 1000L - elapsedMs
                     }
-                    val sleepMs = nextCueMs.coerceIn(45L, 250L)
+                    val nextSecFlipMs = (1000L - (elapsedMs % 1000L)).coerceAtLeast(50L) + 15L
+                    val maxSleepMs = if (pausedSinceMs != 0L) 250L else 1000L
+                    val sleepMs = minOf(nextCueMs, nextSecFlipMs).coerceIn(45L, maxSleepMs)
                     delay(sleepMs)
                 }
             } finally {
@@ -646,7 +649,14 @@ object MeditationTimerController {
                 handleCompletion(playChimeSound = playChimeSound)
                 break
             }
-            delay(100L)
+            val nextCueMs = if (nextSliceIdx < timeline.size) {
+                timeline[nextSliceIdx].startSec * 1000L - elapsedMs
+            } else {
+                totalTimelineSec * 1000L - elapsedMs
+            }
+            val nextSecFlipMs = (1000L - (elapsedMs % 1000L)).coerceAtLeast(50L) + 15L
+            val sleepMs = minOf(nextCueMs, nextSecFlipMs).coerceIn(50L, 1000L)
+            delay(sleepMs)
         }
     }
 

@@ -116,9 +116,25 @@ class JournalSearchScreen(
 ) : LightScreen<Unit, JournalSearchViewModel>(sealedActivity) {
 
     private val repository = JournalRepository.open(lightContext)
+    private val isForegroundFlow = MutableStateFlow(true)
 
     override val viewModelClass: Class<JournalSearchViewModel>
         get() = JournalSearchViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel(): JournalSearchViewModel {
         ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
@@ -132,6 +148,7 @@ class JournalSearchScreen(
         val filter by viewModel.filter.collectAsState()
         val isEditing by viewModel.isEditing.collectAsState()
         val results by viewModel.results.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
 
         val textFieldState = rememberTextFieldState(query)
         val keyboardOptionsFlow = rememberKeyboardOptions()
@@ -159,6 +176,7 @@ class JournalSearchScreen(
                         onSubmit = { text -> viewModel.submitQuery(text) },
                         onBack = { viewModel.closeEditor() },
                         editorKey = "journal-search",
+                        isForeground = isForeground,
                     )
                 } else {
                     Column(modifier = Modifier.fillMaxSize()) {
