@@ -168,6 +168,14 @@ class SettingsViewModel(
         update { it.copy(autoFetchWeather = !it.autoFetchWeather) }
     }
 
+    fun toggleShowStatsOnHome() {
+        update { it.copy(showStatsOnHome = !it.showStatsOnHome) }
+    }
+
+    fun toggleShowPromptOnHome() {
+        update { it.copy(showPromptOnHome = !it.showPromptOnHome) }
+    }
+
     fun toggleTheme() {
         if (LightThemeController.isDarkTheme) {
             LightThemeController.setLightTheme()
@@ -427,6 +435,32 @@ class SettingsScreen(
                                     onClick = {
                                         navigateTo(screenFactory = { act -> WellnessScreen(act, initialTab = WellnessTab.REMINDERS) })
                                     },
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                SettingsActionRow(
+                                    title = "Import & Backup",
+                                    subtitle = "Wi-Fi import, Day One, photos & backups",
+                                    badge = "Open",
+                                    onClick = {
+                                        navigateTo(screenFactory = { act -> ImportExportScreen(act) })
+                                    },
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                SettingsActionRow(
+                                    title = "Home Stats",
+                                    subtitle = "Show entry count & streak on Home",
+                                    badge = if (settings.showStatsOnHome) "ON" else "OFF",
+                                    onClick = { viewModel.toggleShowStatsOnHome() },
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                SettingsActionRow(
+                                    title = "Daily Prompt",
+                                    subtitle = "Show daily writing prompt on Home",
+                                    badge = if (settings.showPromptOnHome) "ON" else "OFF",
+                                    onClick = { viewModel.toggleShowPromptOnHome() },
                                     modifier = Modifier.padding(end = sidePad),
                                 )
 

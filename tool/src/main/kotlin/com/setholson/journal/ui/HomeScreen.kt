@@ -32,6 +32,7 @@ import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.MeditationTimerController
 import com.setholson.journal.data.PhotoTranscriptionQueue
 import com.setholson.journal.data.ReminderAlarmController
+import com.setholson.journal.model.BreathingPattern
 import com.setholson.journal.model.JournalEntry
 import com.setholson.journal.model.JournalMood
 import com.setholson.journal.model.JournalSettings
@@ -175,6 +176,12 @@ class HomeScreen(
         val transcribingQueueActive by viewModel.transcribingQueueActive.collectAsState()
 
         val currentYear = Calendar.getInstance().get(Calendar.YEAR)
+        val routinePattern = BreathingPattern.fromIdOrNull(settings.customBreathPattern)
+        val routineSummary = MeditationTimerController.customSummaryLabel(
+            breathPattern = routinePattern,
+            breathCycles = if (routinePattern != null) settings.customBreathCycles else 0,
+            meditationMinutes = settings.customMeditationMinutes,
+        )
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -212,26 +219,16 @@ class HomeScreen(
                     ) {
                         Spacer(modifier = Modifier.height(6.dp))
 
-                        // Quick Actions: Write & Voice on top, Wellness & Import below
+                        // Voice-first primary action row (+ Voice primary, + Write secondary)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(end = sidePad),
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             HomeActionButton(
-                                label = "+ Write",
+                                label = "Voice Note",
                                 primary = true,
-                                onClick = {
-                                    navigateTo(screenFactory = { act ->
-                                        EntryEditorScreen(act, entryId = null, initialPrompt = null)
-                                    })
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                            HomeActionButton(
-                                label = "+ Voice",
-                                primary = false,
                                 onClick = {
                                     navigateTo(screenFactory = { act ->
                                         EntryEditorScreen(
@@ -242,34 +239,80 @@ class HomeScreen(
                                         )
                                     })
                                 },
+                                modifier = Modifier.weight(1.3f),
+                            )
+                            HomeActionButton(
+                                label = "Write",
+                                primary = false,
+                                onClick = {
+                                    navigateTo(screenFactory = { act ->
+                                        EntryEditorScreen(act, entryId = null, initialPrompt = null)
+                                    })
+                                },
                                 modifier = Modifier.weight(1f),
                             )
                         }
 
-                        Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(end = sidePad),
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        ) {
-                            HomeActionButton(
-                                label = "Wellness",
-                                primary = false,
-                                onClick = {
-                                    navigateTo(screenFactory = { act -> WellnessScreen(act) })
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                            HomeActionButton(
-                                label = "Import",
-                                primary = false,
-                                onClick = {
-                                    navigateTo(screenFactory = { act -> ImportExportScreen(act) })
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
+                        // Quiet single-row Meditate entry (or live countdown when running)
+                        if (medRunning) {
+                            val m = medRemainingSec / 60
+                            val s = medRemainingSec % 60
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = sidePad)
+                                    .background(content, RoundedCornerShape(6.dp))
+                                    .lightClickable {
+                                        navigateTo(screenFactory = { act ->
+                                            WellnessScreen(act, initialTab = WellnessTab.MEDITATE)
+                                        })
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "Meditating · %d:%02d", m, s),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = bg,
+                                )
+                                Text(
+                                    text = "Open →",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = bg,
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = sidePad)
+                                    .border(1.dp, content.copy(alpha = 0.32f), RoundedCornerShape(6.dp))
+                                    .lightClickable {
+                                        navigateTo(screenFactory = { act ->
+                                            WellnessScreen(act, initialTab = WellnessTab.MEDITATE)
+                                        })
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "Meditate",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = content,
+                                )
+                                Text(
+                                    text = "$routineSummary →",
+                                    fontSize = 11.sp,
+                                    color = content.copy(alpha = 0.72f),
+                                )
+                            }
                         }
 
                         if (pendingTranscriptions.isNotEmpty()) {
@@ -333,39 +376,6 @@ class HomeScreen(
                             }
                         }
 
-                        if (medRunning) {
-                            val m = medRemainingSec / 60
-                            val s = medRemainingSec % 60
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(end = sidePad)
-                                    .background(content, RoundedCornerShape(6.dp))
-                                    .lightClickable {
-                                        navigateTo(screenFactory = { act ->
-                                            WellnessScreen(act, initialTab = WellnessTab.MEDITATE)
-                                        })
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    text = String.format(Locale.US, "Meditating · %d:%02d", m, s),
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = bg,
-                                )
-                                Text(
-                                    text = "Open →",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = bg,
-                                )
-                            }
-                        }
-
                         if (settings.lastReminderBannerTitle.isNotBlank()) {
                             Spacer(modifier = Modifier.height(8.dp))
                             Column(
@@ -421,6 +431,7 @@ class HomeScreen(
                                                         act,
                                                         entryId = null,
                                                         initialPrompt = dailyPrompt.text,
+                                                        startWithVoiceRecorder = true,
                                                     )
                                                 })
                                             }
@@ -428,14 +439,15 @@ class HomeScreen(
                                         .padding(horizontal = 10.dp, vertical = 4.dp),
                                 ) {
                                     LightText(
-                                        text = if (isMeditation) "Meditate" else "Write",
+                                        text = if (isMeditation) "Meditate" else "Voice Note",
                                         variant = LightTextVariant.Detail,
                                     )
                                 }
                             }
                         }
 
-                        if (stats.totalEntries > 0 || stats.totalMeditationMinutes > 0) {
+                        // Optional Home Stats (OFF by default, toggleable in Settings)
+                        if (settings.showStatsOnHome && (stats.totalEntries > 0 || stats.totalMeditationMinutes > 0)) {
                             val statText = buildString {
                                 append("${stats.totalEntries} ${if (stats.totalEntries == 1) "entry" else "entries"}")
                                 if (stats.currentStreakDays > 0) append(" · ${stats.currentStreakDays}d streak")
@@ -450,7 +462,7 @@ class HomeScreen(
                         }
 
                         if (onThisDay.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(14.dp))
+                            Spacer(modifier = Modifier.height(12.dp))
                             LightText(
                                 text = "ON THIS DAY",
                                 variant = LightTextVariant.Detail,
@@ -467,7 +479,7 @@ class HomeScreen(
                                         .padding(end = sidePad, bottom = 8.dp)
                                         .border(
                                             width = 1.dp,
-                                            color = content.copy(alpha = 0.65f),
+                                            color = content.copy(alpha = 0.55f),
                                             shape = RoundedCornerShape(6.dp),
                                         )
                                         .lightClickable {
@@ -514,65 +526,84 @@ class HomeScreen(
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(14.dp))
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(end = sidePad)
-                                .border(
-                                    width = 1.dp,
-                                    color = content.copy(alpha = 0.35f),
-                                    shape = RoundedCornerShape(6.dp),
-                                )
-                                .padding(10.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                LightText(
-                                    text = "PROMPT · ${dailyPrompt.category.uppercase(Locale.US)}",
-                                    variant = LightTextVariant.Detail,
-                                    lighten = true,
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .lightClickable { viewModel.shufflePrompt() }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                                ) {
-                                    LightText(text = "Shuffle", variant = LightTextVariant.Detail)
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(6.dp))
-                            LightText(
-                                text = dailyPrompt.text,
-                                variant = LightTextVariant.Paragraph,
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Box(
+                        // Optional Daily Prompt (toggleable in Settings; supports Voice or Write)
+                        if (settings.showPromptOnHome) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Column(
                                 modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = sidePad)
                                     .border(
                                         width = 1.dp,
-                                        color = content.copy(alpha = 0.65f),
-                                        shape = RoundedCornerShape(4.dp),
+                                        color = content.copy(alpha = 0.28f),
+                                        shape = RoundedCornerShape(6.dp),
                                     )
-                                    .lightClickable {
-                                        navigateTo(screenFactory = { act ->
-                                            EntryEditorScreen(
-                                                act,
-                                                entryId = null,
-                                                initialPrompt = dailyPrompt.text,
-                                            )
-                                        })
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    .padding(10.dp),
                             ) {
-                                LightText(text = "Write", variant = LightTextVariant.Detail)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    LightText(
+                                        text = "PROMPT · ${dailyPrompt.category.uppercase(Locale.US)}",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                    )
+                                    LightText(
+                                        text = "Shuffle",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        modifier = Modifier
+                                            .lightClickable { viewModel.shufflePrompt() }
+                                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(5.dp))
+                                LightText(
+                                    text = dailyPrompt.text,
+                                    variant = LightTextVariant.Paragraph,
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .border(1.dp, content.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                                            .lightClickable {
+                                                navigateTo(screenFactory = { act ->
+                                                    EntryEditorScreen(
+                                                        act,
+                                                        entryId = null,
+                                                        initialPrompt = dailyPrompt.text,
+                                                        startWithVoiceRecorder = true,
+                                                    )
+                                                })
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        LightText(text = "Voice", variant = LightTextVariant.Detail)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                            .lightClickable {
+                                                navigateTo(screenFactory = { act ->
+                                                    EntryEditorScreen(
+                                                        act,
+                                                        entryId = null,
+                                                        initialPrompt = dailyPrompt.text,
+                                                    )
+                                                })
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        LightText(text = "Write", variant = LightTextVariant.Detail)
+                                    }
+                                }
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(18.dp))
+                        Spacer(modifier = Modifier.height(16.dp))
                         LightText(
                             text = "ENTRIES",
                             variant = LightTextVariant.Detail,
@@ -648,7 +679,7 @@ private fun HomeActionButton(
                 shape = RoundedCornerShape(6.dp),
             )
             .lightClickable(onClick = onClick)
-            .padding(vertical = 9.dp, horizontal = 6.dp),
+            .padding(vertical = 10.dp, horizontal = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
