@@ -40,10 +40,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Locale
 
 class AllEntriesViewModel(
     private val repository: JournalRepository,
+    private val onlyOnThisDay: Boolean,
 ) : LightViewModel<Unit>() {
 
     private val _entries = MutableStateFlow<List<JournalEntry>>(emptyList())
@@ -55,7 +57,11 @@ class AllEntriesViewModel(
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
         viewModelScope.launch {
-            _entries.value = repository.getAllEntries()
+            _entries.value = if (onlyOnThisDay) {
+                repository.getOnThisDayEntries()
+            } else {
+                repository.getAllEntries()
+            }
         }
     }
 
@@ -65,11 +71,12 @@ class AllEntriesViewModel(
 }
 
 /**
- * Full scrollable chronological archive of all journal entries, matching E-Reader's
- * "More Books" / Library drill-down pattern so Home remains 100% non-scrolling.
+ * Full scrollable archive of journal entries — supports both the complete chronological
+ * journal list ("All Entries") and the previous-years same-day list ("On This Day").
  */
 class AllEntriesScreen(
     private val sealedActivity: SealedLightActivity,
+    private val onlyOnThisDay: Boolean = false,
 ) : LightScreen<Unit, AllEntriesViewModel>(sealedActivity) {
 
     private val repository = JournalRepository.open(lightContext)
@@ -77,7 +84,8 @@ class AllEntriesScreen(
     override val viewModelClass: Class<AllEntriesViewModel>
         get() = AllEntriesViewModel::class.java
 
-    override fun createViewModel(): AllEntriesViewModel = AllEntriesViewModel(repository)
+    override fun createViewModel(): AllEntriesViewModel =
+        AllEntriesViewModel(repository, onlyOnThisDay)
 
     @Composable
     override fun Content() {
@@ -103,6 +111,8 @@ class AllEntriesScreen(
             }
         }
 
+        val currentYear = Calendar.getInstance().get(Calendar.YEAR)
+
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
             val bg = LightThemeTokens.colors.background
@@ -116,12 +126,17 @@ class AllEntriesScreen(
                     .swipeToBack { goBack() },
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
+                    val title = if (onlyOnThisDay) {
+                        "Previous Years (${visibleEntries.size})"
+                    } else {
+                        "All Entries (${visibleEntries.size})"
+                    }
                     BatteryTopBar(
                         leftButton = LightBarButton.LightIcon(
                             icon = LightIcons.BACK,
                             onClick = { goBack() },
                         ),
-                        center = LightTopBarCenter.Text("Entries (${visibleEntries.size})"),
+                        center = LightTopBarCenter.Text(title),
                         rightButton = LightBarButton.LightIcon(
                             icon = LightIcons.SEARCH,
                             onClick = {
@@ -167,22 +182,32 @@ class AllEntriesScreen(
                     ) {
                         if (visibleEntries.isEmpty()) {
                             LightText(
-                                text = "No entries match.",
+                                text = if (onlyOnThisDay) {
+                                    "No entries from previous years on this date."
+                                } else {
+                                    "No entries yet."
+                                },
                                 variant = LightTextVariant.Detail,
                                 lighten = true,
                                 modifier = Modifier.padding(end = sidePad, top = 14.dp),
                             )
                         } else {
-                            var lastMonthHeader = ""
+                            var lastSectionHeader = ""
                             val monthFmt = SimpleDateFormat("MMMM yyyy", Locale.US)
-                            val dayFmt = SimpleDateFormat("EEE, MMM d · h:mm a", Locale.US)
+                            val dayFmt = SimpleDateFormat("EEE, MMM d, yyyy · h:mm a", Locale.US)
 
                             visibleEntries.forEach { entry ->
-                                val monthHeader = monthFmt.format(entry.createdAtEpochMs)
-                                if (monthHeader != lastMonthHeader) {
-                                    lastMonthHeader = monthHeader
+                                val sectionHeader = if (onlyOnThisDay) {
+                                    val yrsAgo = (currentYear - entry.year).coerceAtLeast(1)
+                                    val yrsText = if (yrsAgo == 1) "1 YEAR AGO" else "$yrsAgo YEARS AGO"
+                                    "${entry.year} · $yrsText"
+                                } else {
+                                    monthFmt.format(entry.createdAtEpochMs).uppercase(Locale.US)
+                                }
+                                if (sectionHeader != lastSectionHeader) {
+                                    lastSectionHeader = sectionHeader
                                     LightText(
-                                        text = monthHeader.uppercase(Locale.US),
+                                        text = sectionHeader,
                                         variant = LightTextVariant.Superfine,
                                         lighten = true,
                                         modifier = Modifier.padding(end = sidePad, top = 12.dp, bottom = 2.dp),
