@@ -63,7 +63,9 @@ data class JournalSettings(
     val customBreathCycles: Int = 3,
     val customMeditationMinutes: Int = 5,
     val showStatsOnHome: Boolean = false,
-    val showPromptOnHome: Boolean = true,
+    val showPromptOnHome: Boolean = false,
+    val autoTagEntries: Boolean = true,
+    val customTags: List<String> = emptyList(),
 )
 
 enum class PendingTranscriptionStatus {

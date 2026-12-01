@@ -302,6 +302,9 @@ fun JournalNotesComposer(
     onBack: (String) -> Unit,
     onTextChanged: (String) -> Unit = {},
     promptHint: String = "",
+    onRequestPrompt: (() -> Unit)? = null,
+    onNextPrompt: (() -> Unit)? = null,
+    onClearPrompt: (() -> Unit)? = null,
     placeholder: String = "Write\u2026",
     editorKey: Any = "notes-body",
     isForeground: Boolean = true,
@@ -396,16 +399,104 @@ fun JournalNotesComposer(
         )
 
         if (promptHint.isNotBlank()) {
-            LightText(
-                text = promptHint,
-                variant = LightTextVariant.Detail,
-                lighten = true,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+            androidx.compose.foundation.layout.Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = edgePad, vertical = 4.dp),
+                    .padding(horizontal = edgePad, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LightText(
+                    text = promptHint,
+                    variant = LightTextVariant.Superfine,
+                    lighten = true,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (onNextPrompt != null) {
+                    LightText(
+                        text = "Next",
+                        variant = LightTextVariant.Superfine,
+                        modifier = Modifier
+                            .padding(start = 8.dp)
+                            .then(
+                                Modifier.pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        val d = awaitFirstDown(requireUnconsumed = false)
+                                        while (true) {
+                                            val e = awaitPointerEvent()
+                                            val c = e.changes.firstOrNull { it.id == d.id } ?: break
+                                            if (!c.pressed) {
+                                                onNextPrompt()
+                                                break
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
+                if (onClearPrompt != null) {
+                    LightText(
+                        text = "×",
+                        variant = LightTextVariant.Superfine,
+                        lighten = true,
+                        modifier = Modifier
+                            .padding(start = 4.dp)
+                            .then(
+                                Modifier.pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        val d = awaitFirstDown(requireUnconsumed = false)
+                                        while (true) {
+                                            val e = awaitPointerEvent()
+                                            val c = e.changes.firstOrNull { it.id == d.id } ?: break
+                                            if (!c.pressed) {
+                                                onClearPrompt()
+                                                break
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            Spacer(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(content.copy(alpha = 0.12f)),
             )
+        } else if (onRequestPrompt != null && textStr.length < 40) {
+            androidx.compose.foundation.layout.Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val d = awaitFirstDown(requireUnconsumed = false)
+                            while (true) {
+                                val e = awaitPointerEvent()
+                                val c = e.changes.firstOrNull { it.id == d.id } ?: break
+                                if (!c.pressed) {
+                                    onRequestPrompt()
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    .padding(horizontal = edgePad, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LightText(
+                    text = "Don\u2019t know what to write? Tap for a prompt",
+                    variant = LightTextVariant.Superfine,
+                    lighten = true,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Spacer(
                 modifier = Modifier
                     .fillMaxWidth()

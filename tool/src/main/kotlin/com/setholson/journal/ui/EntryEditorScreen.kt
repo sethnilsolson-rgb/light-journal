@@ -8,6 +8,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,13 +26,20 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
+import com.setholson.journal.data.AutoTagAnalyzer
 import com.setholson.journal.data.JournalImportParser
+import com.setholson.journal.data.JournalPrompt
+import com.setholson.journal.data.JournalPrompts
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.ReminderAlarmController
 import com.setholson.journal.data.TranscriptionResult
@@ -138,6 +147,18 @@ class EntryEditorViewModel(
     private val _albumImages = MutableStateFlow<List<LightMedia.Item.Image>>(emptyList())
     val albumImages: StateFlow<List<LightMedia.Item.Image>> = _albumImages.asStateFlow()
 
+    private val _customTags = MutableStateFlow<List<String>>(emptyList())
+    val customTags: StateFlow<List<String>> = _customTags.asStateFlow()
+
+    private val _autoTagEnabled = MutableStateFlow(true)
+    val autoTagEnabled: StateFlow<Boolean> = _autoTagEnabled.asStateFlow()
+
+    private val _autoAppliedTags = MutableStateFlow<Set<String>>(emptySet())
+    val autoAppliedTags: StateFlow<Set<String>> = _autoAppliedTags.asStateFlow()
+
+    private val dismissedAutoTags = mutableSetOf<String>()
+    private var lastPrompt: JournalPrompt? = null
+
     // Voice Recorder Overlay state
     private val _showVoiceRecorder = MutableStateFlow(startWithVoiceRecorder)
     val showVoiceRecorder: StateFlow<Boolean> = _showVoiceRecorder.asStateFlow()
@@ -180,8 +201,20 @@ class EntryEditorViewModel(
         }
 
         viewModelScope.launch {
+            val settings = repository.getSettings()
+            _customTags.value = settings.customTags
+            _autoTagEnabled.value = settings.autoTagEntries
+
             if (entryId != null) {
                 repository.getEntryById(entryId)?.let { existing ->
+                    val mergedTags = buildList {
+                        addAll(existing.tags)
+                        if (existing.mood != JournalMood.NONE &&
+                            none { it.equals(existing.mood.label, ignoreCase = true) }
+                        ) {
+                            add(existing.mood.label)
+                        }
+                    }
                     _draft.value = EntryDraft(
                         id = existing.id,
                         externalId = existing.externalId,
@@ -190,7 +223,7 @@ class EntryEditorViewModel(
                         body = existing.body,
                         promptUsed = existing.promptUsed,
                         mood = existing.mood,
-                        tags = existing.tags,
+                        tags = mergedTags,
                         locationName = existing.locationName,
                         weatherSummary = existing.weatherSummary,
                         circumstances = existing.circumstances,
@@ -201,7 +234,6 @@ class EntryEditorViewModel(
                     )
                 }
             } else {
-                val settings = repository.getSettings()
                 val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
                 val autoCircumstance = when (hour) {
                     in 5..10 -> "Quiet Morning"
@@ -263,6 +295,97 @@ class EntryEditorViewModel(
     fun updateBodyDraft(raw: String) {
         if (_draft.value.body != raw) {
             _draft.value = _draft.value.copy(body = raw)
+            applyAutoTagsIfEnabled()
+        }
+    }
+
+    fun requestPrompt() {
+        val cal = Calendar.getInstance()
+        val p = if (lastPrompt == null) {
+            JournalPrompts.promptForDate(
+                cal.get(Calendar.YEAR),
+                cal.get(Calendar.MONTH) + 1,
+                cal.get(Calendar.DAY_OF_MONTH),
+            )
+        } else {
+            JournalPrompts.randomPrompt(excluding = lastPrompt)
+        }
+        lastPrompt = p
+        _draft.value = _draft.value.copy(promptUsed = p.text)
+    }
+
+    fun nextPrompt() {
+        val p = JournalPrompts.randomPrompt(excluding = lastPrompt)
+        lastPrompt = p
+        _draft.value = _draft.value.copy(promptUsed = p.text)
+    }
+
+    fun clearPrompt() {
+        _draft.value = _draft.value.copy(promptUsed = "")
+    }
+
+    fun toggleTag(tag: String) {
+        val clean = AutoTagAnalyzer.normalizeTagLabel(tag)
+        if (clean.isEmpty()) return
+        val lower = clean.lowercase(Locale.US)
+        val current = _draft.value.tags
+        val exists = current.any { it.equals(clean, ignoreCase = true) }
+        if (exists) {
+            val next = current.filterNot { it.equals(clean, ignoreCase = true) }
+            dismissedAutoTags.add(lower)
+            _autoAppliedTags.value = _autoAppliedTags.value - lower
+            _draft.value = _draft.value.copy(tags = next)
+        } else {
+            dismissedAutoTags.remove(lower)
+            _autoAppliedTags.value = _autoAppliedTags.value - lower
+            _draft.value = _draft.value.copy(tags = current + clean)
+        }
+    }
+
+    fun toggleAutoTagging() {
+        val nextEnabled = !_autoTagEnabled.value
+        _autoTagEnabled.value = nextEnabled
+        if (nextEnabled) {
+            applyAutoTagsIfEnabled()
+        }
+        viewModelScope.launch {
+            val s = repository.getSettings()
+            repository.saveSettings(s.copy(autoTagEntries = nextEnabled))
+        }
+    }
+
+    private fun applyAutoTagsIfEnabled() {
+        if (!_autoTagEnabled.value) return
+        val d = _draft.value
+        val detected = AutoTagAnalyzer.detectTags(
+            text = "${d.title}\n${d.body}",
+            customTags = _customTags.value,
+        )
+        val detectedLower = detected.map { it.lowercase(Locale.US) }.toSet()
+        val prevAuto = _autoAppliedTags.value
+
+        // Keep user-chosen tags + still-relevant auto tags, drop stale auto tags
+        val kept = d.tags.filter { tag ->
+            val lower = tag.lowercase(Locale.US)
+            lower !in prevAuto || lower in detectedLower
+        }.toMutableList()
+
+        val nextAuto = mutableSetOf<String>()
+        for (tag in kept) {
+            val lower = tag.lowercase(Locale.US)
+            if (lower in prevAuto && lower in detectedLower) nextAuto.add(lower)
+        }
+        for (tag in detected) {
+            val lower = tag.lowercase(Locale.US)
+            if (lower in dismissedAutoTags) continue
+            if (kept.none { it.equals(tag, ignoreCase = true) }) {
+                kept.add(tag)
+                nextAuto.add(lower)
+            }
+        }
+        _autoAppliedTags.value = nextAuto
+        if (kept != d.tags) {
+            _draft.value = d.copy(tags = kept)
         }
     }
 
@@ -271,8 +394,14 @@ class EntryEditorViewModel(
         _activeField.value = null
         val trimmed = raw.trim()
         when (field) {
-            EditorField.TITLE -> _draft.value = _draft.value.copy(title = trimmed)
-            EditorField.BODY -> _draft.value = _draft.value.copy(body = raw.trimEnd())
+            EditorField.TITLE -> {
+                _draft.value = _draft.value.copy(title = trimmed)
+                applyAutoTagsIfEnabled()
+            }
+            EditorField.BODY -> {
+                _draft.value = _draft.value.copy(body = raw.trimEnd())
+                applyAutoTagsIfEnabled()
+            }
             EditorField.LOCATION -> _draft.value = _draft.value.copy(locationName = trimmed)
             EditorField.WEATHER -> _draft.value = _draft.value.copy(weatherSummary = trimmed)
             EditorField.DATE_ISO -> {
@@ -290,8 +419,31 @@ class EntryEditorViewModel(
                 }
             }
             EditorField.TAGS -> {
-                val parsed = trimmed.split(',').map { it.trim().trimStart('#') }.filter { it.isNotBlank() }
-                _draft.value = _draft.value.copy(tags = parsed)
+                val added = trimmed
+                    .split(',')
+                    .map { AutoTagAnalyzer.normalizeTagLabel(it) }
+                    .filter { it.isNotBlank() }
+                if (added.isNotEmpty()) {
+                    val mergedEntryTags = _draft.value.tags.toMutableList()
+                    val mergedCustom = _customTags.value.toMutableList()
+                    for (tag in added) {
+                        dismissedAutoTags.remove(tag.lowercase(Locale.US))
+                        if (mergedEntryTags.none { it.equals(tag, ignoreCase = true) }) {
+                            mergedEntryTags.add(tag)
+                        }
+                        val isPreset = AutoTagAnalyzer.PRESET_TAGS.any { it.equals(tag, ignoreCase = true) }
+                        if (!isPreset && mergedCustom.none { it.equals(tag, ignoreCase = true) }) {
+                            mergedCustom.add(0, tag)
+                        }
+                    }
+                    _draft.value = _draft.value.copy(tags = mergedEntryTags)
+                    _customTags.value = mergedCustom
+                    viewModelScope.launch {
+                        val s = repository.getSettings()
+                        repository.saveSettings(s.copy(customTags = mergedCustom))
+                    }
+                    _statusNote.value = "Added ${added.joinToString(", ") { "#$it" }}"
+                }
             }
         }
     }
@@ -498,6 +650,7 @@ class EntryEditorViewModel(
                     _draft.value = _draft.value.copy(
                         body = TranscriptionService.mergeTranscriptIntoBody(_draft.value.body, result.text),
                     )
+                    applyAutoTagsIfEnabled()
                     _statusNote.value = "Transcript added to entry"
                 }
                 is TranscriptionResult.Error -> {
@@ -522,6 +675,7 @@ class EntryEditorViewModel(
                     _draft.value = _draft.value.copy(
                         body = TranscriptionService.mergeTranscriptIntoBody(_draft.value.body, result.text),
                     )
+                    applyAutoTagsIfEnabled()
                     _statusNote.value = "Page text added to entry"
                 }
                 is TranscriptionResult.Error -> {
@@ -645,6 +799,7 @@ class EntryEditorScreen(
         )
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     override fun Content() {
         val permissionLauncher = rememberPermissionRequestLauncher(Manifest.permission.RECORD_AUDIO)
@@ -664,7 +819,11 @@ class EntryEditorScreen(
         val playerIsPlaying by viewModel.playerIsPlaying.collectAsState()
         val playerPositionMs by viewModel.playerPositionMs.collectAsState()
         val playerDurationMs by viewModel.playerDurationMs.collectAsState()
+        val customTags by viewModel.customTags.collectAsState()
+        val autoTagEnabled by viewModel.autoTagEnabled.collectAsState()
+        val autoAppliedTags by viewModel.autoAppliedTags.collectAsState()
         val isForeground by isForegroundFlow.collectAsState()
+        var showAllTags by remember { mutableStateOf(false) }
 
         val textFieldState = rememberTextFieldState("")
         val keyboardOptionsFlow = rememberKeyboardOptions()
@@ -714,6 +873,9 @@ class EntryEditorScreen(
                         keyboardOptionsFlow = keyboardOptionsFlow,
                         vibrator = sealedActivity.vibrator,
                         promptHint = draft.promptUsed,
+                        onRequestPrompt = { viewModel.requestPrompt() },
+                        onNextPrompt = { viewModel.nextPrompt() },
+                        onClearPrompt = { viewModel.clearPrompt() },
                         placeholder = "Write\u2026",
                         onTextChanged = { text -> viewModel.updateBodyDraft(text) },
                         onSave = { text -> viewModel.submitField(text) },
@@ -727,7 +889,7 @@ class EntryEditorScreen(
                         EditorField.LOCATION -> Triple("Location", "City or place\u2026", true)
                         EditorField.WEATHER -> Triple("Weather", "e.g. 68\u00B0F, Clear", false)
                         EditorField.DATE_ISO -> Triple("Date", "YYYY-MM-DD", false)
-                        EditorField.TAGS -> Triple("Tags", "gratitude, family", false)
+                        EditorField.TAGS -> Triple("Add Custom Tag", "e.g. Piano, Running", true)
                         EditorField.BODY -> Triple("", "", false)
                     }
                     JournalCenteredInputComposer(
@@ -795,16 +957,70 @@ class EntryEditorScreen(
                                 }
                             }
 
+                            // Collapsible "Don't know what to write?" prompt helper right at the top
                             if (draft.promptUsed.isNotBlank()) {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(end = sidePad, bottom = 8.dp)
-                                        .border(1.dp, content.copy(alpha = 0.35f), RoundedCornerShape(5.dp))
-                                        .padding(8.dp),
+                                        .padding(end = sidePad, bottom = 10.dp)
+                                        .border(1.dp, content.copy(alpha = 0.28f), RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
                                 ) {
-                                    LightText(text = "PROMPT", variant = LightTextVariant.Detail, lighten = true)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        LightText(
+                                            text = "PROMPT",
+                                            variant = LightTextVariant.Superfine,
+                                            lighten = true,
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            LightText(
+                                                text = "Another",
+                                                variant = LightTextVariant.Superfine,
+                                                modifier = Modifier
+                                                    .lightClickable { viewModel.nextPrompt() }
+                                                    .padding(vertical = 2.dp),
+                                            )
+                                            LightText(
+                                                text = "Hide",
+                                                variant = LightTextVariant.Superfine,
+                                                lighten = true,
+                                                modifier = Modifier
+                                                    .lightClickable { viewModel.clearPrompt() }
+                                                    .padding(vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
                                     LightText(text = draft.promptUsed, variant = LightTextVariant.Detail)
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = sidePad, bottom = 8.dp)
+                                        .border(1.dp, content.copy(alpha = 0.22f), RoundedCornerShape(5.dp))
+                                        .lightClickable { viewModel.requestPrompt() }
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    LightText(
+                                        text = "Don\u2019t know what to write?",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    LightText(
+                                        text = "Prompt",
+                                        variant = LightTextVariant.Superfine,
+                                        modifier = Modifier.padding(start = 8.dp),
+                                    )
                                 }
                             }
 
@@ -949,22 +1165,103 @@ class EntryEditorScreen(
                                 }
                             }
 
-                            // Mood Picker
+                            // Multi-select + Custom + Auto-Detected Tags
                             Spacer(modifier = Modifier.height(14.dp))
-                            LightText(text = "MOOD", variant = LightTextVariant.Detail, lighten = true)
-                            Spacer(modifier = Modifier.height(6.dp))
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
                                     .padding(end = sidePad),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                JournalMood.entries.filter { it != JournalMood.NONE }.forEach { m ->
-                                    val selected = draft.mood == m
-                                    SelectableChip(m.label, selected) { viewModel.selectMood(m) }
+                                val tagHeader = if (draft.tags.isEmpty()) "TAGS" else "TAGS (${draft.tags.size})"
+                                LightText(text = tagHeader, variant = LightTextVariant.Detail, lighten = true)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .border(
+                                                1.dp,
+                                                content.copy(alpha = if (autoTagEnabled) 0.65f else 0.3f),
+                                                RoundedCornerShape(4.dp),
+                                            )
+                                            .lightClickable { viewModel.toggleAutoTagging() }
+                                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                                    ) {
+                                        LightText(
+                                            text = if (autoTagEnabled) "Auto: ON" else "Auto: OFF",
+                                            variant = LightTextVariant.Superfine,
+                                            lighten = !autoTagEnabled,
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .border(1.dp, content.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+                                            .lightClickable {
+                                                textFieldState.setTextAndPlaceCursorAtEnd("")
+                                                viewModel.openField(EditorField.TAGS)
+                                            }
+                                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                                    ) {
+                                        LightText(text = "+ Custom", variant = LightTextVariant.Superfine)
+                                    }
                                 }
                             }
+
+                            val allTags = remember(customTags, draft.tags) {
+                                val base = AutoTagAnalyzer.allAvailableTags(customTags)
+                                val extras = draft.tags.filter { t -> base.none { it.equals(t, ignoreCase = true) } }
+                                val selectedFirst = (extras + base).sortedByDescending { candidate ->
+                                    draft.tags.any { it.equals(candidate, ignoreCase = true) }
+                                }
+                                selectedFirst
+                            }
+
+                            if (autoAppliedTags.isNotEmpty()) {
+                                LightText(
+                                    text = "Auto-selected from your writing — tap any tag to add or remove",
+                                    variant = LightTextVariant.Superfine,
+                                    lighten = true,
+                                    modifier = Modifier.padding(end = sidePad, top = 4.dp),
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(6.dp))
+                            if (showAllTags) {
+                                FlowRow(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = sidePad),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    allTags.forEach { tag ->
+                                        val isSelected = draft.tags.any { it.equals(tag, ignoreCase = true) }
+                                        SelectableChip(tag, isSelected) { viewModel.toggleTag(tag) }
+                                    }
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(end = sidePad),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    allTags.forEach { tag ->
+                                        val isSelected = draft.tags.any { it.equals(tag, ignoreCase = true) }
+                                        SelectableChip(tag, isSelected) { viewModel.toggleTag(tag) }
+                                    }
+                                }
+                            }
+                            LightText(
+                                text = if (showAllTags) "Collapse tags" else "Show all ${allTags.size} tags",
+                                variant = LightTextVariant.Superfine,
+                                lighten = true,
+                                modifier = Modifier
+                                    .padding(top = 6.dp)
+                                    .lightClickable { showAllTags = !showAllTags }
+                                    .padding(vertical = 2.dp),
+                            )
 
                             // Context
                             Spacer(modifier = Modifier.height(14.dp))
@@ -997,13 +1294,6 @@ class EntryEditorScreen(
                             ContextRow("Weather", draft.weatherSummary.ifBlank { "Add weather" }) {
                                 textFieldState.setTextAndPlaceCursorAtEnd(draft.weatherSummary)
                                 viewModel.openField(EditorField.WEATHER)
-                            }
-                            ContextRow(
-                                "Tags",
-                                if (draft.tags.isEmpty()) "Add tags" else draft.tags.joinToString(", ") { "#$it" },
-                            ) {
-                                textFieldState.setTextAndPlaceCursorAtEnd(draft.tags.joinToString(", "))
-                                viewModel.openField(EditorField.TAGS)
                             }
 
                             // Circumstances

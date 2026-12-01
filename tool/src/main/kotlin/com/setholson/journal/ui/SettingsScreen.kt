@@ -172,8 +172,8 @@ class SettingsViewModel(
         update { it.copy(showStatsOnHome = !it.showStatsOnHome) }
     }
 
-    fun toggleShowPromptOnHome() {
-        update { it.copy(showPromptOnHome = !it.showPromptOnHome) }
+    fun toggleAutoTagEntries() {
+        update { it.copy(autoTagEntries = !it.autoTagEntries) }
     }
 
     fun toggleTheme() {
@@ -457,10 +457,10 @@ class SettingsScreen(
                                 )
 
                                 SettingsActionRow(
-                                    title = "Daily Prompt",
-                                    subtitle = "Show daily writing prompt on Home",
-                                    badge = if (settings.showPromptOnHome) "ON" else "OFF",
-                                    onClick = { viewModel.toggleShowPromptOnHome() },
+                                    title = "Auto-Tag Entries",
+                                    subtitle = "Auto-select matching tags from what you write",
+                                    badge = if (settings.autoTagEntries) "ON" else "OFF",
+                                    onClick = { viewModel.toggleAutoTagEntries() },
                                     modifier = Modifier.padding(end = sidePad),
                                 )
 
