@@ -19,8 +19,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -59,10 +57,10 @@ import com.thelightphone.sdk.audio.LightAudioException
 import com.thelightphone.sdk.audio.LightAudioPlayer
 import com.thelightphone.sdk.audio.LightAudioRecorder
 import com.thelightphone.sdk.checkPermission
-import com.thelightphone.sdk.rememberKeyboardOptions
 import com.thelightphone.sdk.rememberPermissionRequestLauncher
 import com.thelightphone.sdk.shared.LightServiceMethod
 import com.thelightphone.sdk.shared.asKotlinResult
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
@@ -387,6 +385,11 @@ class EntryEditorViewModel(
         if (kept != d.tags) {
             _draft.value = d.copy(tags = kept)
         }
+    }
+
+    fun submitFieldValue(field: EditorField, raw: String) {
+        _activeField.value = field
+        submitField(raw)
     }
 
     fun submitField(raw: String) {
@@ -822,13 +825,32 @@ class EntryEditorScreen(
         val customTags by viewModel.customTags.collectAsState()
         val autoTagEnabled by viewModel.autoTagEnabled.collectAsState()
         val autoAppliedTags by viewModel.autoAppliedTags.collectAsState()
-        val isForeground by isForegroundFlow.collectAsState()
         var showAllTags by remember { mutableStateOf(false) }
 
-        val textFieldState = rememberTextFieldState("")
-        val keyboardOptionsFlow = rememberKeyboardOptions()
         val dateIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(draft.createdAtEpochMs)
         val prettyDate = SimpleDateFormat("EEE, MMM d, yyyy · h:mm a", Locale.US).format(draft.createdAtEpochMs)
+
+        fun openTextEditor(field: EditorField, initialValue: String) {
+            val (title, singleLine, autoCap) = when (field) {
+                EditorField.BODY -> Triple("Entry", false, true)
+                EditorField.TITLE -> Triple("Title", true, true)
+                EditorField.LOCATION -> Triple("Location", true, true)
+                EditorField.WEATHER -> Triple("Weather", true, false)
+                EditorField.DATE_ISO -> Triple("Date (YYYY-MM-DD)", true, false)
+                EditorField.TAGS -> Triple("Add Custom Tag", true, true)
+            }
+            editText(
+                title = title,
+                text = initialValue,
+                singleLine = singleLine,
+                autoCapitalize = autoCap,
+                submitLabel = "Save",
+            ) { result ->
+                if (result is LightTextEditResult.Submitted) {
+                    viewModel.submitFieldValue(field, result.text)
+                }
+            }
+        }
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -841,14 +863,13 @@ class EntryEditorScreen(
                     .fillMaxSize()
                     .background(bg)
                     .then(
-                        if (activeField == null && !showVoiceRecorder && !showAlbumPicker) {
+                        if (!showVoiceRecorder && !showAlbumPicker) {
                             Modifier.swipeToBack { goBack() }
                         } else {
                             Modifier
                         },
                     ),
             ) {
-                val currentField = activeField
                 if (showVoiceRecorder) {
                     VoiceRecorderOverlay(
                         phase = recorderPhase,
@@ -865,45 +886,6 @@ class EntryEditorScreen(
                         onSave = { viewModel.attachRecordedMemo(andTranscribe = false) },
                         onSaveAndTranscribe = { viewModel.attachRecordedMemo(andTranscribe = true) },
                         onClose = { viewModel.closeVoiceRecorder() },
-                    )
-                } else if (currentField == EditorField.BODY) {
-                    JournalNotesComposer(
-                        title = "Entry",
-                        state = textFieldState,
-                        keyboardOptionsFlow = keyboardOptionsFlow,
-                        vibrator = sealedActivity.vibrator,
-                        promptHint = draft.promptUsed,
-                        onRequestPrompt = { viewModel.requestPrompt() },
-                        onNextPrompt = { viewModel.nextPrompt() },
-                        onClearPrompt = { viewModel.clearPrompt() },
-                        placeholder = "Write\u2026",
-                        onTextChanged = { text -> viewModel.updateBodyDraft(text) },
-                        onSave = { text -> viewModel.submitField(text) },
-                        onBack = { text -> viewModel.submitField(text) },
-                        editorKey = "journal-body-${draft.id}",
-                        isForeground = isForeground,
-                    )
-                } else if (currentField != null) {
-                    val (title, placeholder, caps) = when (currentField) {
-                        EditorField.TITLE -> Triple("Title", "Optional\u2026", true)
-                        EditorField.LOCATION -> Triple("Location", "City or place\u2026", true)
-                        EditorField.WEATHER -> Triple("Weather", "e.g. 68\u00B0F, Clear", false)
-                        EditorField.DATE_ISO -> Triple("Date", "YYYY-MM-DD", false)
-                        EditorField.TAGS -> Triple("Add Custom Tag", "e.g. Piano, Running", true)
-                        EditorField.BODY -> Triple("", "", false)
-                    }
-                    JournalCenteredInputComposer(
-                        title = title,
-                        state = textFieldState,
-                        keyboardOptionsFlow = keyboardOptionsFlow,
-                        vibrator = sealedActivity.vibrator,
-                        submitLabel = "Save",
-                        placeholder = placeholder,
-                        initialCaps = caps && textFieldState.text.isEmpty(),
-                        onSubmit = { text -> viewModel.submitField(text) },
-                        onBack = { viewModel.closeField() },
-                        editorKey = "journal-field-${currentField.name}",
-                        isForeground = isForeground,
                     )
                 } else {
                     Column(modifier = Modifier.fillMaxSize()) {
@@ -1030,10 +1012,7 @@ class EntryEditorScreen(
                                     label = "Title",
                                     value = draft.title,
                                     placeholder = "Optional…",
-                                    onClick = {
-                                        textFieldState.setTextAndPlaceCursorAtEnd(draft.title)
-                                        viewModel.openField(EditorField.TITLE)
-                                    },
+                                    onClick = { openTextEditor(EditorField.TITLE, draft.title) },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
@@ -1046,10 +1025,7 @@ class EntryEditorScreen(
                                     .fillMaxWidth()
                                     .padding(end = sidePad)
                                     .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-                                    .lightClickable {
-                                        textFieldState.setTextAndPlaceCursorAtEnd(draft.body)
-                                        viewModel.openField(EditorField.BODY)
-                                    }
+                                    .lightClickable { openTextEditor(EditorField.BODY, draft.body) }
                                     .padding(10.dp),
                             ) {
                                 LightText(text = "ENTRY", variant = LightTextVariant.Detail, lighten = true)
@@ -1196,10 +1172,7 @@ class EntryEditorScreen(
                                     Box(
                                         modifier = Modifier
                                             .border(1.dp, content.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-                                            .lightClickable {
-                                                textFieldState.setTextAndPlaceCursorAtEnd("")
-                                                viewModel.openField(EditorField.TAGS)
-                                            }
+                                            .lightClickable { openTextEditor(EditorField.TAGS, "") }
                                             .padding(horizontal = 7.dp, vertical = 3.dp),
                                     ) {
                                         LightText(text = "+ Custom", variant = LightTextVariant.Superfine)
@@ -1284,16 +1257,13 @@ class EntryEditorScreen(
                             Spacer(modifier = Modifier.height(6.dp))
 
                             ContextRow("Date", prettyDate) {
-                                textFieldState.setTextAndPlaceCursorAtEnd(dateIso)
-                                viewModel.openField(EditorField.DATE_ISO)
+                                openTextEditor(EditorField.DATE_ISO, dateIso)
                             }
                             ContextRow("Location", draft.locationName.ifBlank { "Add location" }) {
-                                textFieldState.setTextAndPlaceCursorAtEnd(draft.locationName)
-                                viewModel.openField(EditorField.LOCATION)
+                                openTextEditor(EditorField.LOCATION, draft.locationName)
                             }
                             ContextRow("Weather", draft.weatherSummary.ifBlank { "Add weather" }) {
-                                textFieldState.setTextAndPlaceCursorAtEnd(draft.weatherSummary)
-                                viewModel.openField(EditorField.WEATHER)
+                                openTextEditor(EditorField.WEATHER, draft.weatherSummary)
                             }
 
                             // Circumstances

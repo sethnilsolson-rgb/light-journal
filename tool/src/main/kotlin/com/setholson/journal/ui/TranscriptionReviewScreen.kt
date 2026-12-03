@@ -3,8 +3,6 @@ package com.setholson.journal.ui
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -15,13 +13,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicText
-import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -30,7 +25,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -42,13 +36,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
@@ -56,15 +45,12 @@ import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.PhotoTranscriptionQueue
 import com.setholson.journal.model.PendingTranscription
 import com.setholson.journal.model.PendingTranscriptionStatus
-import com.thelightphone.lp3Keyboard.ui.KeyboardOptions
 import com.thelightphone.sdk.LightScreen
-import com.thelightphone.sdk.LightVibrator
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
-import com.thelightphone.sdk.rememberKeyboardOptions
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.thelightphone.sdk.ui.LightBarButton
-import com.thelightphone.sdk.ui.LightBottomBar
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
@@ -75,24 +61,17 @@ import com.thelightphone.sdk.ui.LightThemeTokens
 import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
 import com.thelightphone.sdk.ui.gridUnitsAsDp
-import com.thelightphone.sdk.ui.keyboard.LightEmbeddedLp3Keyboard
 import com.thelightphone.sdk.ui.lightClickable
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import kotlin.math.abs
-import kotlin.math.roundToInt
 
 private enum class ReviewEditOverlay {
     NONE,
-    BODY,
-    DATE,
-    TITLE,
     FULLSCREEN_PHOTO,
 }
 
@@ -229,9 +208,7 @@ class TranscriptionReviewScreen(
         val showQueueList by viewModel.showQueueList.collectAsState()
         val statusBanner by viewModel.statusBanner.collectAsState()
         val confirmAllPrompt by viewModel.confirmAllPrompt.collectAsState()
-        val isForeground by isForegroundFlow.collectAsState()
 
-        val keyboardOptionsFlow = rememberKeyboardOptions()
         var editOverlay by remember { mutableStateOf(ReviewEditOverlay.NONE) }
 
         val activeItem = remember(items, selectedId) {
@@ -244,6 +221,48 @@ class TranscriptionReviewScreen(
         val failedCount = remember(items) { items.count { it.status == PendingTranscriptionStatus.FAILED } }
         val activeIndex = remember(items, activeItem) {
             if (activeItem == null) -1 else items.indexOfFirst { it.id == activeItem.id }
+        }
+
+        fun openBodyEditor(item: PendingTranscription) {
+            editText(
+                title = "Edit Transcription",
+                text = item.transcribedText,
+                singleLine = false,
+                autoCapitalize = true,
+                submitLabel = "Done",
+            ) { result ->
+                if (result is LightTextEditResult.Submitted) {
+                    viewModel.saveDraft(item, item.detectedDateIso, item.title, result.text)
+                }
+            }
+        }
+
+        fun openDateEditor(item: PendingTranscription) {
+            editText(
+                title = "Entry Date (YYYY-MM-DD)",
+                text = item.detectedDateIso,
+                singleLine = true,
+                autoCapitalize = false,
+                submitLabel = "Save",
+            ) { result ->
+                if (result is LightTextEditResult.Submitted) {
+                    viewModel.saveDraft(item, result.text.trim(), item.title, item.transcribedText)
+                }
+            }
+        }
+
+        fun openTitleEditor(item: PendingTranscription) {
+            editText(
+                title = "Entry Title",
+                text = item.title,
+                singleLine = true,
+                autoCapitalize = true,
+                submitLabel = "Save",
+            ) { result ->
+                if (result is LightTextEditResult.Submitted) {
+                    viewModel.saveDraft(item, item.detectedDateIso, result.text.trim(), item.transcribedText)
+                }
+            }
         }
 
         LightTheme(colors = themeColors) {
@@ -264,72 +283,7 @@ class TranscriptionReviewScreen(
                     },
             ) {
                 when {
-                    // 1. Split Photo + Keyboard Body Editor (zoom the photo while editing text!)
-                    editOverlay == ReviewEditOverlay.BODY && activeItem != null -> {
-                        val bodyState = remember(activeItem.id, activeItem.transcribedText) {
-                            TextFieldState(activeItem.transcribedText)
-                        }
-                        SplitPhotoBodyEditor(
-                            photoFile = viewModel.photoFile(activeItem.photoFileName),
-                            state = bodyState,
-                            keyboardOptionsFlow = keyboardOptionsFlow,
-                            vibrator = sealedActivity.vibrator,
-                            isForeground = isForeground,
-                            onSave = { updated ->
-                                viewModel.saveDraft(activeItem, activeItem.detectedDateIso, activeItem.title, updated)
-                                editOverlay = ReviewEditOverlay.NONE
-                            },
-                            onBack = { updated ->
-                                viewModel.saveDraft(activeItem, activeItem.detectedDateIso, activeItem.title, updated)
-                                editOverlay = ReviewEditOverlay.NONE
-                            },
-                        )
-                    }
-
-                    // 2. Date editor
-                    editOverlay == ReviewEditOverlay.DATE && activeItem != null -> {
-                        val dateState = remember(activeItem.id, activeItem.detectedDateIso) {
-                            TextFieldState(activeItem.detectedDateIso)
-                        }
-                        JournalCenteredInputComposer(
-                            title = "Entry Date (YYYY-MM-DD)",
-                            state = dateState,
-                            keyboardOptionsFlow = keyboardOptionsFlow,
-                            vibrator = sealedActivity.vibrator,
-                            onSubmit = { value ->
-                                viewModel.saveDraft(activeItem, value.trim(), activeItem.title, activeItem.transcribedText)
-                                editOverlay = ReviewEditOverlay.NONE
-                            },
-                            onBack = { editOverlay = ReviewEditOverlay.NONE },
-                            placeholder = "2024-10-14",
-                            editorKey = "review-date-${activeItem.id}",
-                            isForeground = isForeground,
-                        )
-                    }
-
-                    // 3. Title editor
-                    editOverlay == ReviewEditOverlay.TITLE && activeItem != null -> {
-                        val titleState = remember(activeItem.id, activeItem.title) {
-                            TextFieldState(activeItem.title)
-                        }
-                        JournalCenteredInputComposer(
-                            title = "Entry Title",
-                            state = titleState,
-                            keyboardOptionsFlow = keyboardOptionsFlow,
-                            vibrator = sealedActivity.vibrator,
-                            onSubmit = { value ->
-                                viewModel.saveDraft(activeItem, activeItem.detectedDateIso, value.trim(), activeItem.transcribedText)
-                                editOverlay = ReviewEditOverlay.NONE
-                            },
-                            onBack = { editOverlay = ReviewEditOverlay.NONE },
-                            placeholder = "Title",
-                            initialCaps = true,
-                            editorKey = "review-title-${activeItem.id}",
-                            isForeground = isForeground,
-                        )
-                    }
-
-                    // 4. Fullscreen zoomable photo viewer
+                    // 1. Fullscreen zoomable photo viewer
                     editOverlay == ReviewEditOverlay.FULLSCREEN_PHOTO && activeItem != null -> {
                         ZoomableReviewPhotoPane(
                             file = viewModel.photoFile(activeItem.photoFileName),
@@ -339,7 +293,7 @@ class TranscriptionReviewScreen(
                         )
                     }
 
-                    // 5. Main Review Screen (Split Zoomable Photo + Transcription OR Queue List)
+                    // 2. Main Review Screen (Split Zoomable Photo + Transcription OR Queue List)
                     else -> {
                         Column(modifier = Modifier.fillMaxSize()) {
                             val centerTitle = when {
@@ -547,7 +501,7 @@ class TranscriptionReviewScreen(
                                             Box(
                                                 modifier = Modifier
                                                     .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
-                                                    .lightClickable { editOverlay = ReviewEditOverlay.DATE }
+                                                    .lightClickable { openDateEditor(activeItem) }
                                                     .padding(horizontal = 7.dp, vertical = 4.dp),
                                             ) {
                                                 Text(
@@ -561,7 +515,7 @@ class TranscriptionReviewScreen(
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .border(1.dp, content.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
-                                                    .lightClickable { editOverlay = ReviewEditOverlay.TITLE }
+                                                    .lightClickable { openTitleEditor(activeItem) }
                                                     .padding(horizontal = 7.dp, vertical = 4.dp),
                                             ) {
                                                 Text(
@@ -588,7 +542,7 @@ class TranscriptionReviewScreen(
 
                                         Spacer(modifier = Modifier.height(5.dp))
 
-                                        // Scrollable transcription body (tap to open Split Photo + Keyboard Editor)
+                                        // Scrollable transcription body (tap to edit with LightOS keyboard)
                                         val bodyScroll = rememberScrollState()
                                         Box(
                                             modifier = Modifier
@@ -597,7 +551,7 @@ class TranscriptionReviewScreen(
                                                 .border(1.dp, content.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
                                                 .lightClickable {
                                                     if (activeItem.status != PendingTranscriptionStatus.TRANSCRIBING) {
-                                                        editOverlay = ReviewEditOverlay.BODY
+                                                        openBodyEditor(activeItem)
                                                     }
                                                 }
                                                 .padding(8.dp),
@@ -690,7 +644,7 @@ class TranscriptionReviewScreen(
                                                 modifier = Modifier
                                                     .weight(0.9f)
                                                     .border(1.dp, content.copy(alpha = 0.6f), RoundedCornerShape(5.dp))
-                                                    .lightClickable { editOverlay = ReviewEditOverlay.BODY }
+                                                    .lightClickable { openBodyEditor(activeItem) }
                                                     .padding(vertical = 10.dp),
                                                 contentAlignment = Alignment.Center,
                                             ) {
@@ -894,209 +848,5 @@ private fun ZoomableReviewPhotoPane(
                 Text(text = if (isExpanded) "Done" else "Zoom", fontSize = 10.sp, color = content)
             }
         }
-    }
-}
-
-/**
- * Split-screen Transcription Editor: keeps the zoomable/pannable photo live in the top pane
- * right above the scrollable LightOS text editor & embedded LP3 keyboard so users can inspect
- * handwriting while correcting words.
- */
-@Composable
-private fun SplitPhotoBodyEditor(
-    photoFile: File,
-    state: TextFieldState,
-    keyboardOptionsFlow: StateFlow<KeyboardOptions>,
-    vibrator: LightVibrator,
-    isForeground: Boolean = true,
-    onSave: (String) -> Unit,
-    onBack: (String) -> Unit,
-) {
-    val content = LightThemeTokens.colors.content
-    val bg = LightThemeTokens.colors.background
-    val edgePad = 10.dp
-
-    val keyboardViewModel = rememberJournalKeyboardViewModel(
-        state = state,
-        singleLine = false,
-        initialCaps = false,
-        autoCapitalize = true,
-        keyboardOptionsFlow = keyboardOptionsFlow,
-        vibrator = vibrator,
-        onReturn = {},
-        editorKey = "split-review-${photoFile.name}",
-    )
-
-    val textStr = state.text.toString()
-    val cursorIndex = state.selection.min.coerceIn(0, textStr.length)
-    val scrollState = rememberScrollState()
-    var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
-    var viewportHeightPx by remember { mutableIntStateOf(0) }
-    var cursorVisible by remember { mutableStateOf(true) }
-    var fullPhoto by remember { mutableStateOf(false) }
-
-    LaunchedEffect(textStr, cursorIndex, isForeground) {
-        if (!isForeground) {
-            cursorVisible = false
-            return@LaunchedEffect
-        }
-        cursorVisible = true
-        while (true) {
-            delay(550L)
-            cursorVisible = !cursorVisible
-        }
-    }
-
-    LaunchedEffect(textStr.length, cursorIndex, textLayout, viewportHeightPx) {
-        val layout = textLayout ?: return@LaunchedEffect
-        if (viewportHeightPx <= 0) return@LaunchedEffect
-        val safePos = cursorIndex.coerceIn(0, layout.layoutInput.text.length)
-        val rect = layout.getCursorRect(safePos)
-        val curScroll = scrollState.value
-        val pad = 24
-        if (rect.bottom.roundToInt() + pad > curScroll + viewportHeightPx) {
-            scrollState.scrollTo((rect.bottom.roundToInt() + pad - viewportHeightPx).coerceAtLeast(0))
-        } else if (rect.top.roundToInt() - pad < curScroll) {
-            scrollState.scrollTo((rect.top.roundToInt() - pad).coerceAtLeast(0))
-        }
-    }
-
-    val bodyStyle = lightScaledTextStyle(LightThemeTokens.typography.paragraph, content)
-
-    if (fullPhoto) {
-        ZoomableReviewPhotoPane(
-            file = photoFile,
-            isExpanded = true,
-            onToggleExpand = { fullPhoto = false },
-            modifier = Modifier.fillMaxSize(),
-        )
-        return
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(bg),
-    ) {
-        // Top ~30%: Live zoomable photo of the handwritten page
-        ZoomableReviewPhotoPane(
-            file = photoFile,
-            isExpanded = false,
-            onToggleExpand = { fullPhoto = true },
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(0.45f)
-                .border(0.5.dp, content.copy(alpha = 0.35f)),
-        )
-
-        // Middle ~30%: Full-width scrollable editable transcription right above keyboard
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(0.55f)
-                .onSizeChanged { viewportHeightPx = it.height },
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(scrollState)
-                    .pointerInput(Unit) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            val startPos = down.position
-                            var moved = false
-                            var draggedHorizontally = false
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!change.pressed) {
-                                    if (!moved) {
-                                        val layout = textLayout
-                                        if (layout != null) {
-                                            val localX = (startPos.x - 10.dp.toPx()).coerceAtLeast(0f)
-                                            val localY = (startPos.y - 6.dp.toPx()).coerceAtLeast(0f)
-                                            val pos = if (localY > layout.size.height) {
-                                                state.text.length
-                                            } else {
-                                                layout.getOffsetForPosition(Offset(localX, localY))
-                                            }
-                                            state.edit { selection = TextRange(pos.coerceIn(0, length)) }
-                                        }
-                                    }
-                                    break
-                                }
-                                val dx = abs(change.position.x - startPos.x)
-                                val dy = abs(change.position.y - startPos.y)
-                                if (dx > viewConfiguration.touchSlop || dy > viewConfiguration.touchSlop) {
-                                    moved = true
-                                    if (!draggedHorizontally && dx > dy * 1.6f) {
-                                        draggedHorizontally = true
-                                    }
-                                }
-                                if (draggedHorizontally) {
-                                    val layout = textLayout
-                                    if (layout != null) {
-                                        val localX = (change.position.x - 10.dp.toPx()).coerceAtLeast(0f)
-                                        val localY = (change.position.y - 6.dp.toPx()).coerceAtLeast(0f)
-                                        val pos = layout.getOffsetForPosition(Offset(localX, localY))
-                                        state.edit { selection = TextRange(pos.coerceIn(0, length)) }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(horizontal = edgePad, vertical = 6.dp),
-            ) {
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    BasicText(
-                        text = textStr,
-                        style = bodyStyle,
-                        onTextLayout = { textLayout = it },
-                        softWrap = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (cursorVisible) {
-                        textLayout?.let { layout ->
-                            val safePos = cursorIndex.coerceIn(0, layout.layoutInput.text.length)
-                            val rect = layout.getCursorRect(safePos)
-                            Box(
-                                modifier = Modifier
-                                    .offset { IntOffset(rect.left.roundToInt(), rect.top.roundToInt()) }
-                                    .width(2.dp)
-                                    .height(with(LocalDensity.current) { rect.height.toDp().coerceAtLeast(15.dp) })
-                                    .background(content),
-                            )
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(16.dp))
-            }
-        }
-
-        Spacer(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(content.copy(alpha = 0.35f)),
-        )
-
-        LightEmbeddedLp3Keyboard(
-            viewModel = keyboardViewModel,
-            additionalBottomHeight = 4.5f.gridUnitsAsDp(),
-            bottomBar = {
-                LightBottomBar(
-                    items = listOf(
-                        LightBarButton.Text(
-                            text = "Back",
-                            onClick = { onBack(state.text.toString()) },
-                        ),
-                        LightBarButton.Text(
-                            text = "Done",
-                            onClick = { onSave(state.text.toString()) },
-                        ),
-                    ),
-                )
-            },
-        )
     }
 }
