@@ -81,8 +81,25 @@ class AllEntriesScreen(
 
     private val repository = JournalRepository.open(lightContext)
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
     override val viewModelClass: Class<AllEntriesViewModel>
         get() = AllEntriesViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel(): AllEntriesViewModel =
         AllEntriesViewModel(repository, onlyOnThisDay)
@@ -90,6 +107,7 @@ class AllEntriesScreen(
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val allEntries by viewModel.entries.collectAsState()
         val selectedTag by viewModel.selectedTag.collectAsState()
 
@@ -143,6 +161,7 @@ class AllEntriesScreen(
                                 navigateTo(screenFactory = { act -> JournalSearchScreen(act) })
                             },
                         ),
+                        isForeground = isForeground,
                         modifier = Modifier.padding(bottom = 2.dp),
                     )
 

@@ -125,6 +125,11 @@ class EntryDetailViewModel(
         super.onScreenHide(screen)
     }
 
+    override fun onAppPause() {
+        player.pause()
+        super.onAppPause()
+    }
+
     override fun onCleared() {
         playerJob?.cancel()
         runCatching { player.release() }

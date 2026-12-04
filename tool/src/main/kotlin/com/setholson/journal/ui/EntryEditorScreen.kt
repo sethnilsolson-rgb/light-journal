@@ -271,6 +271,14 @@ class EntryEditorViewModel(
         super.onScreenHide(screen)
     }
 
+    override fun onAppPause() {
+        if (_recorderPhase.value == VoiceRecorderPhase.RECORDING) {
+            stopRecording(moveToReview = true)
+        }
+        player.pause()
+        super.onAppPause()
+    }
+
     override fun onCleared() {
         elapsedJob?.cancel()
         playerJob?.cancel()

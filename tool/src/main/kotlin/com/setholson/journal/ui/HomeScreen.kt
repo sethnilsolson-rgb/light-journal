@@ -213,8 +213,25 @@ class HomeScreen(
 
     private val repository = JournalRepository.open(lightContext)
 
+    private val isForegroundFlow = MutableStateFlow(true)
+
     override val viewModelClass: Class<HomeViewModel>
         get() = HomeViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel(): HomeViewModel {
         ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
@@ -224,6 +241,7 @@ class HomeScreen(
     @Composable
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val entries by viewModel.entries.collectAsState()
         val onThisDay by viewModel.onThisDay.collectAsState()
         val settings by viewModel.settings.collectAsState()
@@ -297,6 +315,7 @@ class HomeScreen(
                                 navigateTo(screenFactory = { act -> SettingsScreen(act) })
                             },
                         ),
+                        isForeground = isForeground,
                         modifier = Modifier.padding(bottom = 2.dp),
                     )
                 }
