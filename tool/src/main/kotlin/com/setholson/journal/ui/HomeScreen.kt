@@ -23,8 +23,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
+import com.setholson.journal.data.JournalEntryPoint
 import com.setholson.journal.data.JournalReminderScheduler
 import com.setholson.journal.data.JournalRepository
+import com.setholson.journal.data.JournalUsbSync
 import com.setholson.journal.data.MeditationTimerController
 import com.setholson.journal.data.PhotoTranscriptionQueue
 import com.setholson.journal.data.ReminderAlarmController
@@ -172,6 +174,8 @@ class HomeViewModel(
 
     private var appliedDefaultOledDark = false
 
+    private var usbListenerStarted = false
+
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
         if (!appliedDefaultOledDark) {
@@ -180,11 +184,23 @@ class HomeViewModel(
         }
         ReminderAlarmController.stopAlarm(lightContext.notifications)
         PhotoTranscriptionQueue.ensureLoaded(repository)
+        if (!usbListenerStarted) {
+            usbListenerStarted = true
+            viewModelScope.launch {
+                JournalEntryPoint.usbUpdateCount.collect { tick ->
+                    if (tick > 0L) {
+                        refresh()
+                    }
+                }
+            }
+        }
         refresh()
     }
 
     fun refresh() {
         viewModelScope.launch {
+            JournalUsbSync.processUsbImportFolder(repository)
+            JournalUsbSync.syncSharedBackupMirror(repository)
             _entries.value = repository.getAllEntries()
             _onThisDay.value = repository.getOnThisDayEntries()
             val s = repository.getSettings()

@@ -24,7 +24,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.BackupSummary
+import com.setholson.journal.data.JournalEntryPoint
 import com.setholson.journal.data.JournalRepository
+import com.setholson.journal.data.JournalUsbSync
 import com.setholson.journal.data.PhotoTranscriptionQueue
 import com.setholson.journal.data.TranscriptionService
 import com.setholson.journal.data.WifiJournalServer
@@ -87,10 +89,34 @@ class ImportExportViewModel(
     val pendingTranscriptions: StateFlow<List<PendingTranscription>> = PhotoTranscriptionQueue.items
     val isQueueProcessing: StateFlow<Boolean> = PhotoTranscriptionQueue.isProcessing
 
+    private var usbListenerStarted = false
+
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
         PhotoTranscriptionQueue.ensureLoaded(repository)
+        if (!usbListenerStarted) {
+            usbListenerStarted = true
+            viewModelScope.launch {
+                JournalEntryPoint.usbUpdateCount.collect { tick ->
+                    if (tick > 0L) {
+                        _backupSummary.value = repository.getBackupSummary()
+                        _status.value = "Updated from USB Dashboard."
+                    }
+                }
+            }
+        }
         viewModelScope.launch {
+            val usb = JournalUsbSync.processUsbImportFolder(repository)
+            JournalUsbSync.syncSharedBackupMirror(repository)
+            if (usb.anythingImported) {
+                val parts = buildList {
+                    if (usb.entriesImported > 0) add("${usb.entriesImported} entries")
+                    if (usb.photosQueuedForOcr > 0) add("${usb.photosQueuedForOcr} OCR photo(s)")
+                }.joinToString(", ")
+                if (parts.isNotEmpty()) {
+                    _status.value = "USB import: $parts"
+                }
+            }
             _hasTranscriptionKey.value = TranscriptionService.isConfigured(repository.getSettings())
             _backupSummary.value = repository.getBackupSummary()
         }
@@ -332,6 +358,27 @@ class ImportExportScreen(
                                     color = bg,
                                 )
                             }
+                        }
+
+                        LightText(
+                            text = "USB DASHBOARD & CLOUD BACKUP",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = sidePad, bottom = 12.dp)
+                                .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                .padding(10.dp),
+                        ) {
+                            LightText(
+                                text = "Plug into your computer and open the Light Dashboard: drop Day One ZIPs, notes, voice memos, or journal photos into Import, browse Journal Backup, or click Create Backup ZIP.",
+                                variant = LightTextVariant.Detail,
+                                lighten = true,
+                            )
                         }
 
                         LightText(

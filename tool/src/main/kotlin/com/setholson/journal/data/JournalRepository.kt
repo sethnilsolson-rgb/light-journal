@@ -145,13 +145,16 @@ class JournalRepository(
             month = cal.get(Calendar.MONTH) + 1,
             dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
         )
-        database.journalDao().upsertEntry(normalized.toEntity())
+        val id = database.journalDao().upsertEntry(normalized.toEntity())
+        JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+        id
     }
 
     suspend fun toggleStar(entryId: Long): JournalEntry? = withContext(Dispatchers.IO) {
         val existing = database.journalDao().getEntryById(entryId) ?: return@withContext null
         val updated = existing.copy(starred = !existing.starred, updatedAtEpochMs = System.currentTimeMillis())
         database.journalDao().upsertEntry(updated)
+        JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
         updated.toModel()
     }
 
@@ -164,6 +167,7 @@ class JournalRepository(
         existing?.audioFiles?.forEach { rel ->
             runCatching { File(audioDir, rel).delete() }
         }
+        JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
     }
 
     // -------------------------------------------------------------------------
@@ -226,6 +230,9 @@ class JournalRepository(
             database.journalDao().upsertEntry(entry.toEntity())
             imported++
         }
+        if (imported > 0) {
+            JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+        }
         ImportReport(
             entriesImported = imported,
             photosImported = batch.extractedPhotoCount,
@@ -257,7 +264,9 @@ class JournalRepository(
             tags = listOf("physical-journal"),
             sourceApp = "Physical Journal",
         )
-        database.journalDao().upsertEntry(entry.toEntity())
+        val id = database.journalDao().upsertEntry(entry.toEntity())
+        JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+        id
     }
 
     suspend fun createVoiceMemoEntry(
@@ -283,7 +292,9 @@ class JournalRepository(
             tags = listOf("voice-memo"),
             sourceApp = sourceApp,
         )
-        database.journalDao().upsertEntry(entry.toEntity())
+        val id = database.journalDao().upsertEntry(entry.toEntity())
+        JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+        id
     }
 
     // -------------------------------------------------------------------------
@@ -485,6 +496,8 @@ class JournalRepository(
 
         @Volatile
         private var instance: JournalRepository? = null
+
+        fun peekInstance(): JournalRepository? = instance
 
         fun open(lightContext: SealedLightContext): JournalRepository = getInstance(
             dbProvider = {

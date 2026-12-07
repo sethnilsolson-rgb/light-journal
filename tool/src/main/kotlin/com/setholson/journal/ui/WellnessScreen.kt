@@ -61,6 +61,87 @@ enum class WellnessTab(val label: String) {
     REMINDERS("Reminders"),
 }
 
+/**
+ * One-tap common breathing + stillness combinations so users can launch a favorite
+ * routine immediately while still keeping full custom control below.
+ */
+data class MeditationQuickPreset(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val breathPatternId: String,
+    val breathCycles: Int,
+    val meditationMinutes: Int,
+) {
+    fun totalSeconds(): Int {
+        val pat = BreathingPattern.fromIdOrNull(breathPatternId)
+        val breathSec = (pat?.cycleDurationSec() ?: 0) * (if (pat != null) breathCycles else 0)
+        return breathSec + meditationMinutes * 60
+    }
+}
+
+val COMMON_MEDITATION_PRESETS: List<MeditationQuickPreset> = listOf(
+    MeditationQuickPreset(
+        id = "box_2m_still_5m",
+        title = "Box + 5m",
+        subtitle = "2m breath · 5m still",
+        breathPatternId = BreathingPattern.BOX.name,
+        breathCycles = 8,
+        meditationMinutes = 5,
+    ),
+    MeditationQuickPreset(
+        id = "calm_478_still_5m",
+        title = "4-7-8 + 5m",
+        subtitle = "4 cycles · 5m still",
+        breathPatternId = BreathingPattern.CALM_478.name,
+        breathCycles = 4,
+        meditationMinutes = 5,
+    ),
+    MeditationQuickPreset(
+        id = "deep_55_still_10m",
+        title = "5-5 + 10m",
+        subtitle = "1m breath · 10m still",
+        breathPatternId = BreathingPattern.DEEP_55.name,
+        breathCycles = 6,
+        meditationMinutes = 10,
+    ),
+    MeditationQuickPreset(
+        id = "box_3m_still_15m",
+        title = "Box + 15m",
+        subtitle = "3m breath · 15m still",
+        breathPatternId = BreathingPattern.BOX.name,
+        breathCycles = 11,
+        meditationMinutes = 15,
+    ),
+    MeditationQuickPreset(
+        id = "still_10m",
+        title = "Still 10m",
+        subtitle = "Quiet stillness",
+        breathPatternId = "NONE",
+        breathCycles = 0,
+        meditationMinutes = 10,
+    ),
+    MeditationQuickPreset(
+        id = "still_25m",
+        title = "Still 25m",
+        subtitle = "Deep stillness",
+        breathPatternId = "NONE",
+        breathCycles = 0,
+        meditationMinutes = 25,
+    ),
+)
+
+internal const val MIN_CUSTOM_MEDITATION_MINUTES = 0
+internal const val MAX_CUSTOM_MEDITATION_MINUTES = 180
+internal const val MIN_CUSTOM_BREATH_CYCLES = 1
+internal const val MAX_CUSTOM_BREATH_CYCLES = 30
+
+internal fun clampCustomMeditationMinutes(minutes: Int): Int =
+    minutes.coerceIn(MIN_CUSTOM_MEDITATION_MINUTES, MAX_CUSTOM_MEDITATION_MINUTES)
+
+internal fun clampCustomBreathCycles(cycles: Int): Int =
+    cycles.coerceIn(MIN_CUSTOM_BREATH_CYCLES, MAX_CUSTOM_BREATH_CYCLES)
+
 class WellnessViewModel(
     private val repository: JournalRepository,
     private val lightContext: SealedLightContext,
@@ -110,7 +191,7 @@ class WellnessViewModel(
         _tab.value = newTab
     }
 
-    // ---- Custom Breathing + Meditation Routine ----
+    // ---- Custom Breathing + Meditation Routine & 1-Tap Quick Presets ----
 
     fun setCustomBreathPattern(patternName: String) {
         runCatching { sealedActivity.vibrator.click() }
@@ -120,13 +201,45 @@ class WellnessViewModel(
     fun stepCustomBreathCycles(delta: Int) {
         runCatching { sealedActivity.vibrator.click() }
         updateSettings { s ->
-            s.copy(customBreathCycles = (s.customBreathCycles + delta).coerceIn(1, 20))
+            s.copy(customBreathCycles = clampCustomBreathCycles(s.customBreathCycles + delta))
         }
     }
 
     fun setCustomMeditationMinutes(mins: Int) {
         runCatching { sealedActivity.vibrator.click() }
-        updateSettings { it.copy(customMeditationMinutes = mins) }
+        updateSettings { it.copy(customMeditationMinutes = clampCustomMeditationMinutes(mins)) }
+    }
+
+    fun stepCustomMeditationMinutes(delta: Int) {
+        runCatching { sealedActivity.vibrator.click() }
+        updateSettings { s ->
+            s.copy(customMeditationMinutes = clampCustomMeditationMinutes(s.customMeditationMinutes + delta))
+        }
+    }
+
+    fun startQuickPreset(preset: MeditationQuickPreset) {
+        runCatching { sealedActivity.vibrator.click() }
+        val nextSettings = _settings.value.copy(
+            customBreathPattern = preset.breathPatternId,
+            customBreathCycles = if (preset.breathCycles > 0) preset.breathCycles else _settings.value.customBreathCycles,
+            customMeditationMinutes = clampCustomMeditationMinutes(preset.meditationMinutes),
+        )
+        _settings.value = nextSettings
+        MeditationTimerController.updateSettings(nextSettings)
+        viewModelScope.launch {
+            repository.saveSettings(nextSettings)
+        }
+        val pat = BreathingPattern.fromIdOrNull(preset.breathPatternId)
+        val cycles = if (pat != null) preset.breathCycles else 0
+        MeditationTimerController.startCustomSession(
+            sealedActivity = sealedActivity,
+            lightContext = lightContext,
+            repository = repository,
+            settings = nextSettings,
+            breathPattern = pat,
+            breathCycles = cycles,
+            meditationMinutes = nextSettings.customMeditationMinutes,
+        )
     }
 
     fun startOrPauseRoutine() {
@@ -225,6 +338,17 @@ class WellnessViewModel(
         }
     }
 
+    fun setJournalReminderTime(hour24: Int, minute: Int) {
+        updateSettings { s ->
+            s.copy(
+                journalReminderEnabled = true,
+                journalReminderHour = hour24.coerceIn(0, 23),
+                journalReminderMinute = minute.coerceIn(0, 59),
+                lastJournalReminderDate = "",
+            )
+        }
+    }
+
     fun toggleMeditationReminder(): Boolean {
         val enabling = !_settings.value.meditationReminderEnabled
         updateSettings { s ->
@@ -242,6 +366,17 @@ class WellnessViewModel(
             s.copy(
                 meditationReminderHour = total / 60,
                 meditationReminderMinute = total % 60,
+                lastMeditationReminderDate = "",
+            )
+        }
+    }
+
+    fun setMeditationReminderTime(hour24: Int, minute: Int) {
+        updateSettings { s ->
+            s.copy(
+                meditationReminderEnabled = true,
+                meditationReminderHour = hour24.coerceIn(0, 23),
+                meditationReminderMinute = minute.coerceIn(0, 59),
                 lastMeditationReminderDate = "",
             )
         }
@@ -360,11 +495,16 @@ class WellnessScreen(
                                 title = "Journal",
                                 enabled = settings.journalReminderEnabled,
                                 timeLabel = formatTime12h(settings.journalReminderHour, settings.journalReminderMinute),
+                                presets = listOf("7:30 AM" to (7 to 30), "8:30 PM" to (20 to 30), "9:30 PM" to (21 to 30)),
                                 onToggle = {
                                     val enabledNow = viewModel.toggleJournalReminder()
                                     if (enabledNow && !notificationsGranted) {
                                         notifPermissionLauncher?.launch()
                                     }
+                                },
+                                onSelectPreset = { h, m ->
+                                    viewModel.setJournalReminderTime(h, m)
+                                    if (!notificationsGranted) notifPermissionLauncher?.launch()
                                 },
                                 onStep = { delta -> viewModel.stepJournalReminder(delta) },
                                 modifier = Modifier.padding(end = sidePad),
@@ -376,11 +516,16 @@ class WellnessScreen(
                                 title = "Meditation",
                                 enabled = settings.meditationReminderEnabled,
                                 timeLabel = formatTime12h(settings.meditationReminderHour, settings.meditationReminderMinute),
+                                presets = listOf("7:00 AM" to (7 to 0), "12:30 PM" to (12 to 30), "9:00 PM" to (21 to 0)),
                                 onToggle = {
                                     val enabledNow = viewModel.toggleMeditationReminder()
                                     if (enabledNow && !notificationsGranted) {
                                         notifPermissionLauncher?.launch()
                                     }
+                                },
+                                onSelectPreset = { h, m ->
+                                    viewModel.setMeditationReminderTime(h, m)
+                                    if (!notificationsGranted) notifPermissionLauncher?.launch()
                                 },
                                 onStep = { delta -> viewModel.stepMeditationReminder(delta) },
                                 modifier = Modifier.padding(end = sidePad),
@@ -584,10 +729,62 @@ class WellnessScreen(
                                 }
                             }
 
-                            // Routine Configuration: Breathing + Silent Meditation
+                            // 1-Tap Quick Starts (Common Breathing + Stillness Combinations)
                             Spacer(modifier = Modifier.height(16.dp))
                             LightText(
-                                text = "BREATHING",
+                                text = "1-TAP QUICK START",
+                                variant = LightTextVariant.Detail,
+                                lighten = true,
+                                modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
+                            )
+
+                            COMMON_MEDITATION_PRESETS.chunked(2).forEach { rowPresets ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(end = sidePad, bottom = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    rowPresets.forEach { preset ->
+                                        val isCurrent = settings.customBreathPattern.equals(preset.breathPatternId, ignoreCase = true) &&
+                                            settings.customMeditationMinutes == preset.meditationMinutes &&
+                                            (preset.breathCycles == 0 || settings.customBreathCycles == preset.breathCycles)
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .background(if (isCurrent && timerRunning) content else bg, RoundedCornerShape(6.dp))
+                                                .border(
+                                                    width = if (isCurrent) 1.5.dp else 1.dp,
+                                                    color = content.copy(alpha = if (isCurrent) 0.9f else 0.45f),
+                                                    shape = RoundedCornerShape(6.dp),
+                                                )
+                                                .lightClickable { viewModel.startQuickPreset(preset) }
+                                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                                        ) {
+                                            Text(
+                                                text = preset.title,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (isCurrent && timerRunning) bg else content,
+                                            )
+                                            Spacer(modifier = Modifier.height(2.dp))
+                                            Text(
+                                                text = preset.subtitle,
+                                                fontSize = 11.sp,
+                                                color = (if (isCurrent && timerRunning) bg else content).copy(alpha = 0.72f),
+                                            )
+                                        }
+                                    }
+                                    if (rowPresets.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+
+                            // Custom Routine Configuration: Breathing + Custom Stillness Time
+                            Spacer(modifier = Modifier.height(12.dp))
+                            LightText(
+                                text = "CUSTOM BREATHING",
                                 variant = LightTextVariant.Detail,
                                 lighten = true,
                                 modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
@@ -627,55 +824,91 @@ class WellnessScreen(
                             }
 
                             if (customPat != null) {
+                                val breathSec = customPat.cycleDurationSec() * settings.customBreathCycles
+                                val breathTimeLabel = String.format(Locale.US, "%d:%02d", breathSec / 60, breathSec % 60)
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(end = sidePad),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
                                     Text(
-                                        text = "Cycles (${customPat.label})",
+                                        text = "${settings.customBreathCycles} cyc ($breathTimeLabel)",
                                         fontSize = 12.sp,
-                                        color = content.copy(alpha = 0.78f),
+                                        color = content.copy(alpha = 0.82f),
                                         modifier = Modifier.weight(1f),
                                     )
-                                    Box(
-                                        modifier = Modifier
-                                            .border(1.dp, content.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
-                                            .lightClickable { viewModel.stepCustomBreathCycles(-1) }
-                                            .padding(horizontal = 12.dp, vertical = 5.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(text = "−", fontSize = 13.sp, color = content)
-                                    }
-                                    Text(
-                                        text = "${settings.customBreathCycles}",
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = content,
-                                        modifier = Modifier.padding(horizontal = 6.dp),
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .border(1.dp, content.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
-                                            .lightClickable { viewModel.stepCustomBreathCycles(1) }
-                                            .padding(horizontal = 12.dp, vertical = 5.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(text = "+", fontSize = 13.sp, color = content)
+                                    listOf("−5" to -5, "−1" to -1, "+1" to 1, "+5" to 5).forEach { (lbl, d) ->
+                                        Box(
+                                            modifier = Modifier
+                                                .border(1.dp, content.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+                                                .lightClickable { viewModel.stepCustomBreathCycles(d) }
+                                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(text = lbl, fontSize = 12.sp, color = content)
+                                        }
                                     }
                                 }
                             }
 
                             Spacer(modifier = Modifier.height(14.dp))
                             LightText(
-                                text = "MEDITATION",
+                                text = "CUSTOM STILLNESS TIME",
                                 variant = LightTextVariant.Detail,
                                 lighten = true,
                                 modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
                             )
+
+                            // Custom minute stepper (supports any exact time 0..180 min, e.g. 7m, 25m, 45m)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = sidePad, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                listOf("−5m" to -5, "−1m" to -1).forEach { (lbl, d) ->
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .border(1.dp, content.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+                                            .lightClickable { viewModel.stepCustomMeditationMinutes(d) }
+                                            .padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(text = lbl, fontSize = 12.sp, color = content)
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1.3f)
+                                        .border(1.dp, content.copy(alpha = 0.85f), RoundedCornerShape(5.dp))
+                                        .padding(vertical = 7.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "${settings.customMeditationMinutes} min",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = content,
+                                    )
+                                }
+                                listOf("+1m" to 1, "+5m" to 5).forEach { (lbl, d) ->
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .border(1.dp, content.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+                                            .lightClickable { viewModel.stepCustomMeditationMinutes(d) }
+                                            .padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(text = lbl, fontSize = 12.sp, color = content)
+                                    }
+                                }
+                            }
 
                             Row(
                                 modifier = Modifier
@@ -683,7 +916,7 @@ class WellnessScreen(
                                     .padding(end = sidePad),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                listOf(0, 2, 5, 10, 15, 20, 30).forEach { m ->
+                                listOf(0, 5, 10, 15, 20, 25, 30).forEach { m ->
                                     val sel = settings.customMeditationMinutes == m
                                     Box(
                                         modifier = Modifier
@@ -784,7 +1017,9 @@ private fun ReminderScheduleCard(
     title: String,
     enabled: Boolean,
     timeLabel: String,
+    presets: List<Pair<String, Pair<Int, Int>>> = emptyList(),
     onToggle: () -> Unit,
+    onSelectPreset: (Int, Int) -> Unit = { _, _ -> },
     onStep: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -830,15 +1065,45 @@ private fun ReminderScheduleCard(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        if (presets.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(7.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                presets.forEach { (label, hm) ->
+                    val active = enabled && timeLabel == label
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(if (active) content else bg, RoundedCornerShape(4.dp))
+                            .border(1.dp, content.copy(alpha = if (active) 0.9f else 0.4f), RoundedCornerShape(4.dp))
+                            .lightClickable { onSelectPreset(hm.first, hm.second) }
+                            .padding(vertical = 5.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 11.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (active) bg else content,
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(7.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             listOf(
                 "−1h" to -60,
                 "−15m" to -15,
+                "−5m" to -5,
+                "+5m" to 5,
                 "+15m" to 15,
                 "+1h" to 60,
             ).forEach { (label, delta) ->
@@ -852,7 +1117,7 @@ private fun ReminderScheduleCard(
                 ) {
                     Text(
                         text = label,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         color = content,
                     )
                 }
