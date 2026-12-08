@@ -1,6 +1,8 @@
 package com.setholson.journal.data
 
 import com.setholson.journal.model.ImportReport
+import com.setholson.journal.model.JournalEntry
+import com.setholson.journal.model.JournalMood
 import com.setholson.journal.model.TranscriptionProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -9,6 +11,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -18,7 +23,9 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLDecoder
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Locale
 import java.util.UUID
 
@@ -28,16 +35,64 @@ private data class MultipartPart(
     val bytes: ByteArray,
 )
 
+@Serializable
+private data class WebEntrySummaryDto(
+    val id: Long,
+    val title: String,
+    val date: String,
+    val mood: String,
+    val tags: List<String>,
+    val location: String,
+    val starred: Boolean,
+    val snippet: String,
+    val photoCount: Int,
+    val audioCount: Int,
+    val updatedAt: Long,
+)
+
+@Serializable
+private data class WebEntryDetailDto(
+    val id: Long,
+    val title: String,
+    val date: String,
+    val body: String,
+    val mood: String,
+    val tags: List<String>,
+    val location: String,
+    val weather: String,
+    val circumstances: String,
+    val starred: Boolean,
+)
+
+@Serializable
+private data class WebSaveEntryRequest(
+    val id: Long? = null,
+    val title: String = "",
+    val date: String = "",
+    val body: String = "",
+    val mood: String = "NONE",
+    val tags: List<String> = emptyList(),
+    val location: String = "",
+    val starred: Boolean = false,
+)
+
 /**
- * Local Wi-Fi HTTP server for importing Day One exports (.zip / .json),
- * notes (.md / .txt), previous voice memos (.m4a / .mp3 / .wav), physical journal photos,
- * setting an optional transcription API key, and downloading backups.
+ * Local Wi-Fi HTTP server for:
+ * 1. Live Laptop Browser Journal Editor (create, read, search, edit, delete entries over Wi-Fi)
+ * 2. Easy GitHub Cloud Sync setup (paste repo + token from laptop so phone syncs over cellular too!)
+ * 3. Importing Day One exports (.zip / .json), notes (.md / .txt), voice memos, physical journal photos,
+ *    setting an optional transcription API key, and downloading Complete Backups (.zip).
  */
 class WifiJournalServer(
     private val repository: JournalRepository,
     private val onImportComplete: (ImportReport) -> Unit,
     private val onConfigSaved: (String) -> Unit = {},
 ) {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
     private var serverSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
     private var acceptJob: Job? = null
@@ -104,7 +159,9 @@ class WifiJournalServer(
             val parts = requestLine.split(' ')
             if (parts.size < 2) return
             val method = parts[0].uppercase(Locale.US)
-            val path = parts[1].substringBefore('?')
+            val rawTarget = parts[1]
+            val path = rawTarget.substringBefore('?')
+            val queryString = rawTarget.substringAfter('?', "")
 
             val headers = mutableMapOf<String, String>()
             while (true) {
@@ -130,14 +187,91 @@ class WifiJournalServer(
                     } else {
                         "Not configured"
                     }
+                    val ghConfigured = JournalGitHubSync.isConfigured(settings)
+                    val ghStatusLine = if (ghConfigured) {
+                        "Connected to ${JournalGitHubSync.normalizeRepoSlug(settings.githubRepo)} (${settings.githubBranch.ifBlank { "main" }}/${settings.githubFolder.ifBlank { "entries" }}, token ${JournalGitHubSync.maskToken(settings.githubToken)})"
+                    } else {
+                        "Not configured"
+                    }
                     val sizeMb = String.format(Locale.US, "%.1f MB", summary.totalMediaBytes / (1024.0 * 1024.0))
                     val backupSummaryLine = "${summary.entryCount} entries &middot; ${summary.photoCount} photos &middot; ${summary.audioCount} voice memos ($sizeMb media)"
                     val html = PAGE_HTML
                         .replace("__BACKUP_SUMMARY__", backupSummaryLine)
-                        .replace("__TRANSCRIPTION_STATUS__", statusLine)
+                        .replace("__TRANSCRIPTION_STATUS__", htmlEscape(statusLine))
                         .replace("__SELECTED_PROVIDER__", TranscriptionProvider.fromId(settings.transcriptionProvider).id)
                         .replace("__AUTO_TRANSCRIBE_CHECKED__", if (hasKey) "checked" else "")
+                        .replace("__GH_STATUS__", htmlEscape(ghStatusLine))
+                        .replace("__GH_REPO__", htmlEscape(settings.githubRepo))
+                        .replace("__GH_BRANCH__", htmlEscape(settings.githubBranch.ifBlank { "main" }))
+                        .replace("__GH_FOLDER__", htmlEscape(settings.githubFolder.ifBlank { "entries" }))
+                        .replace("__GH_AUTOSYNC_CHECKED__", if (settings.githubAutoSync) "checked" else "")
                     sendResponse(output, 200, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                }
+                method == "GET" && path == "/api/entries" -> {
+                    val entries = repository.getAllEntries().map { e ->
+                        val snippet = e.body.replace(Regex("\\s+"), " ").trim().take(120)
+                        WebEntrySummaryDto(
+                            id = e.id,
+                            title = e.title,
+                            date = String.format(Locale.US, "%04d-%02d-%02d", e.year, e.month, e.dayOfMonth),
+                            mood = e.mood.name,
+                            tags = e.tags,
+                            location = e.locationName,
+                            starred = e.starred,
+                            snippet = snippet,
+                            photoCount = e.photoFiles.size,
+                            audioCount = e.audioFiles.size,
+                            updatedAt = e.updatedAtEpochMs,
+                        )
+                    }
+                    sendResponse(
+                        output,
+                        200,
+                        "application/json; charset=utf-8",
+                        json.encodeToString(entries).toByteArray(Charsets.UTF_8),
+                    )
+                }
+                method == "GET" && path == "/api/entry" -> {
+                    val id = parseQueryParams(queryString)["id"]?.toLongOrNull()
+                    val entry = id?.let { repository.getEntryById(it) }
+                    if (entry == null) {
+                        sendResponse(output, 404, "application/json; charset=utf-8", """{"error":"Entry not found"}""".toByteArray())
+                    } else {
+                        val dto = WebEntryDetailDto(
+                            id = entry.id,
+                            title = entry.title,
+                            date = String.format(Locale.US, "%04d-%02d-%02d", entry.year, entry.month, entry.dayOfMonth),
+                            body = entry.body,
+                            mood = entry.mood.name,
+                            tags = entry.tags,
+                            location = entry.locationName,
+                            weather = entry.weatherSummary,
+                            circumstances = entry.circumstances,
+                            starred = entry.starred,
+                        )
+                        sendResponse(
+                            output,
+                            200,
+                            "application/json; charset=utf-8",
+                            json.encodeToString(dto).toByteArray(Charsets.UTF_8),
+                        )
+                    }
+                }
+                method == "POST" && path == "/api/entry" -> {
+                    handleSaveWebEntry(input, output, contentLength)
+                }
+                method == "DELETE" && path == "/api/entry" -> {
+                    val id = parseQueryParams(queryString)["id"]?.toLongOrNull()
+                    if (id == null) {
+                        sendResponse(output, 400, "application/json; charset=utf-8", """{"error":"Missing id"}""".toByteArray())
+                    } else {
+                        repository.deleteEntry(id)
+                        onConfigSaved("Deleted entry from browser.")
+                        sendResponse(output, 200, "application/json; charset=utf-8", """{"ok":true}""".toByteArray())
+                    }
+                }
+                method == "POST" && path == "/config/github" -> {
+                    handleGitHubConfig(input, output, contentType, contentLength)
                 }
                 method == "GET" && path == "/export/zip" -> {
                     val entries = repository.getAllEntries()
@@ -187,6 +321,146 @@ class WifiJournalServer(
                 }
             }
         }
+    }
+
+    private suspend fun handleSaveWebEntry(
+        input: BufferedInputStream,
+        output: OutputStream,
+        contentLength: Long,
+    ) {
+        if (contentLength <= 0L || contentLength > 5L * 1024L * 1024L) {
+            sendResponse(output, 400, "application/json; charset=utf-8", """{"error":"Invalid payload"}""".toByteArray())
+            return
+        }
+        val rawBody = readExactBytes(input, contentLength.toInt()).toString(Charsets.UTF_8)
+        val req = runCatching { json.decodeFromString<WebSaveEntryRequest>(rawBody) }.getOrNull()
+        if (req == null) {
+            sendResponse(output, 400, "application/json; charset=utf-8", """{"error":"Malformed JSON"}""".toByteArray())
+            return
+        }
+
+        val existing = req.id?.takeIf { it > 0L }?.let { repository.getEntryById(it) }
+        val now = System.currentTimeMillis()
+        val parsedDateEpoch = req.date.trim().takeIf { it.isNotEmpty() }?.let {
+            JournalImportParser.parseDateIsoToEpoch(it)
+        }
+        val createdEpoch = when {
+            existing != null && parsedDateEpoch != null -> {
+                val oldDate = String.format(Locale.US, "%04d-%02d-%02d", existing.year, existing.month, existing.dayOfMonth)
+                if (oldDate == req.date.trim()) existing.createdAtEpochMs else parsedDateEpoch
+            }
+            existing != null -> existing.createdAtEpochMs
+            parsedDateEpoch != null -> parsedDateEpoch
+            else -> now
+        }
+        val cal = Calendar.getInstance().apply { timeInMillis = createdEpoch }
+        val mood = JournalMood.entries.firstOrNull {
+            it.name.equals(req.mood, ignoreCase = true) || it.label.equals(req.mood, ignoreCase = true)
+        } ?: JournalMood.NONE
+        val cleanTags = req.tags.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+
+        val toSave = if (existing != null) {
+            existing.copy(
+                createdAtEpochMs = createdEpoch,
+                updatedAtEpochMs = now,
+                year = cal.get(Calendar.YEAR),
+                month = cal.get(Calendar.MONTH) + 1,
+                dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
+                title = req.title.trim(),
+                body = req.body,
+                mood = mood,
+                tags = cleanTags,
+                locationName = req.location.trim(),
+                starred = req.starred,
+            )
+        } else {
+            JournalEntry(
+                externalId = JournalGitHubSync.stableExternalId(""),
+                createdAtEpochMs = createdEpoch,
+                updatedAtEpochMs = now,
+                year = cal.get(Calendar.YEAR),
+                month = cal.get(Calendar.MONTH) + 1,
+                dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
+                title = req.title.trim(),
+                body = req.body,
+                mood = mood,
+                tags = cleanTags,
+                locationName = req.location.trim(),
+                starred = req.starred,
+                sourceApp = "Light Journal",
+            )
+        }
+
+        val savedId = repository.saveEntry(toSave)
+        val saved = repository.getEntryById(savedId) ?: toSave.copy(id = savedId)
+        onConfigSaved(if (existing == null) "Saved new entry from browser." else "Updated entry from browser.")
+        val dto = WebEntryDetailDto(
+            id = saved.id,
+            title = saved.title,
+            date = String.format(Locale.US, "%04d-%02d-%02d", saved.year, saved.month, saved.dayOfMonth),
+            body = saved.body,
+            mood = saved.mood.name,
+            tags = saved.tags,
+            location = saved.locationName,
+            weather = saved.weatherSummary,
+            circumstances = saved.circumstances,
+            starred = saved.starred,
+        )
+        sendResponse(
+            output,
+            200,
+            "application/json; charset=utf-8",
+            json.encodeToString(dto).toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    private suspend fun handleGitHubConfig(
+        input: BufferedInputStream,
+        output: OutputStream,
+        contentType: String,
+        contentLength: Long,
+    ) {
+        val boundary = extractBoundary(contentType)
+        if (boundary == null || contentLength <= 0L || contentLength > 64 * 1024) {
+            sendResponse(output, 400, "text/plain; charset=utf-8", "Invalid request.".toByteArray())
+            return
+        }
+        val bodyBytes = readExactBytes(input, contentLength.toInt())
+        val mpParts = parseMultipart(bodyBytes, boundary)
+        val repoRaw = mpParts.firstOrNull { it.fieldName == "repo" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val branchRaw = mpParts.firstOrNull { it.fieldName == "branch" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val folderRaw = mpParts.firstOrNull { it.fieldName == "folder" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val tokenRaw = mpParts.firstOrNull { it.fieldName == "token" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+        val clearToken = mpParts.firstOrNull { it.fieldName == "clearToken" }?.bytes?.toString(Charsets.UTF_8)?.trim()
+            ?.equals("true", ignoreCase = true) == true
+        val autoSync = mpParts.firstOrNull { it.fieldName == "autoSync" }?.bytes?.toString(Charsets.UTF_8)?.trim()
+            ?.equals("true", ignoreCase = true) ?: true
+
+        val current = repository.getSettings()
+        val normalizedRepo = JournalGitHubSync.normalizeRepoSlug(repoRaw)
+        val newToken = when {
+            clearToken -> ""
+            tokenRaw.isNotEmpty() -> tokenRaw
+            else -> current.githubToken
+        }
+        val updated = current.copy(
+            githubRepo = normalizedRepo,
+            githubBranch = branchRaw.ifBlank { "main" },
+            githubFolder = folderRaw.trim('/').ifBlank { "entries" },
+            githubToken = newToken,
+            githubAutoSync = autoSync,
+        )
+        repository.saveSettings(updated)
+
+        val summary = if (JournalGitHubSync.isConfigured(updated)) {
+            "Saved GitHub Sync (${updated.githubRepo}, token ${JournalGitHubSync.maskToken(updated.githubToken)}). Tap Sync Now on your Light Phone!"
+        } else if (clearToken || (normalizedRepo.isEmpty() && newToken.isEmpty())) {
+            "Cleared GitHub Sync settings."
+        } else {
+            "Saved partial GitHub settings — add both owner/repo and Personal Access Token to enable sync."
+        }
+        onConfigSaved(summary)
+        sendResponse(output, 200, "text/plain; charset=utf-8", summary.toByteArray(Charsets.UTF_8))
     }
 
     private suspend fun handleJournalImport(
@@ -447,6 +721,26 @@ class WifiJournalServer(
         sendResponse(output, 200, "text/plain; charset=utf-8", summary.toByteArray(Charsets.UTF_8))
     }
 
+    private fun parseQueryParams(query: String): Map<String, String> {
+        if (query.isBlank()) return emptyMap()
+        val out = mutableMapOf<String, String>()
+        for (pair in query.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq > 0) {
+                val k = runCatching { URLDecoder.decode(pair.substring(0, eq), "UTF-8") }.getOrDefault(pair.substring(0, eq))
+                val v = runCatching { URLDecoder.decode(pair.substring(eq + 1), "UTF-8") }.getOrDefault(pair.substring(eq + 1))
+                out[k] = v
+            }
+        }
+        return out
+    }
+
+    private fun htmlEscape(raw: String): String = raw
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+
     private fun extractBoundary(contentType: String): String? {
         val idx = contentType.indexOf("boundary=", ignoreCase = true)
         if (idx < 0) return null
@@ -595,88 +889,376 @@ class WifiJournalServer(
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Light Journal</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background:#000; color:#fff; max-width:680px; margin:0 auto; padding:24px; line-height:1.5; }
-    h1 { font-weight:300; letter-spacing:0.5px; margin-bottom:4px; }
-    h2 { font-weight:500; font-size:1.05rem; margin-top:0; }
-    .sub { color:#aaa; font-size:0.88rem; margin-bottom:20px; }
-    .card { border:1px solid #333; border-radius:10px; padding:18px; margin-bottom:16px; background:#0b0b0b; }
-    input, textarea, select { width:100%; box-sizing:border-box; background:#141414; color:#fff; border:1px solid #444; border-radius:6px; padding:9px; margin:6px 0 12px; font-size:0.95rem; }
-    button, a.btn { display:inline-block; background:#fff; color:#000; border:none; border-radius:6px; padding:10px 16px; font-weight:600; cursor:pointer; text-decoration:none; font-size:0.95rem; margin-right:8px; }
-    a.btn.sec, button.sec { background:#111; color:#fff; border:1px solid #555; }
-    .status { margin-top:10px; color:#ccc; font-size:0.9rem; }
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; background:#000; color:#fff; max-width:980px; margin:0 auto; padding:22px; line-height:1.5; }
+    header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; border-bottom:1px solid #262626; padding-bottom:14px; margin-bottom:18px; }
+    h1 { font-weight:300; letter-spacing:0.5px; margin:0; font-size:1.55rem; }
+    h2 { font-weight:500; font-size:1.02rem; margin-top:0; }
+    .sub { color:#9c9c9c; font-size:0.86rem; }
+    .tabs { display:flex; gap:8px; }
+    .tab { background:#0d0d0d; color:#bbb; border:1px solid #333; border-radius:999px; padding:7px 14px; font-size:0.86rem; cursor:pointer; }
+    .tab.active { background:#fff; color:#000; border-color:#fff; font-weight:600; }
+    .pane { display:none; }
+    .pane.active { display:block; }
+    .card { border:1px solid #2b2b2b; border-radius:10px; padding:18px; margin-bottom:16px; background:#0a0a0a; }
+    input, textarea, select { width:100%; background:#121212; color:#fff; border:1px solid #3a3a3a; border-radius:6px; padding:9px 10px; margin:4px 0 10px; font-size:0.93rem; font-family:inherit; }
+    textarea { resize:vertical; }
+    button, a.btn { display:inline-block; background:#fff; color:#000; border:none; border-radius:6px; padding:9px 15px; font-weight:600; cursor:pointer; text-decoration:none; font-size:0.9rem; margin-right:6px; }
+    a.btn.sec, button.sec { background:#111; color:#fff; border:1px solid #4a4a4a; }
+    button.danger { background:#180909; color:#ff8080; border:1px solid #662a2a; }
+    .status { margin-top:8px; color:#cfcfcf; font-size:0.88rem; }
+    .editor-grid { display:grid; grid-template-columns:280px 1fr; gap:16px; min-height:560px; }
+    @media (max-width:740px) { .editor-grid { grid-template-columns:1fr; } }
+    .entry-list { border:1px solid #262626; border-radius:10px; background:#080808; display:flex; flex-direction:column; max-height:680px; }
+    .list-head { padding:10px; border-bottom:1px solid #222; display:flex; gap:6px; }
+    .list-head input { margin:0; padding:7px 9px; font-size:0.86rem; }
+    .list-body { overflow-y:auto; flex:1; }
+    .entry-item { padding:11px 12px; border-bottom:1px solid #1b1b1b; cursor:pointer; }
+    .entry-item:hover { background:#141414; }
+    .entry-item.active { background:#1f1f1f; border-left:3px solid #fff; }
+    .entry-date { font-size:0.76rem; color:#8f8f8f; display:flex; justify-content:space-between; }
+    .entry-title { font-size:0.92rem; font-weight:500; margin:2px 0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .entry-snip { font-size:0.8rem; color:#9a9a9a; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .editor-box { border:1px solid #262626; border-radius:10px; background:#080808; padding:16px; display:flex; flex-direction:column; }
+    .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+    .row3 { display:grid; grid-template-columns:145px 155px 1fr; gap:10px; }
+    @media (max-width:600px) { .row, .row3 { grid-template-columns:1fr; } }
+    #edBody { flex:1; min-height:330px; line-height:1.65; font-size:0.98rem; }
+    .ed-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-top:6px; }
   </style>
 </head>
 <body>
-  <h1>Light Journal</h1>
-  <div class="sub">Back up everything (entries + photos + voice memos) or transfer files over local Wi-Fi.</div>
+  <header>
+    <div>
+      <h1>Light Journal</h1>
+      <div class="sub">__BACKUP_SUMMARY__</div>
+    </div>
+    <div class="tabs">
+      <button class="tab active" onclick="switchTab('write', this)">Write &amp; Edit</button>
+      <button class="tab" onclick="switchTab('cloud', this)">Cloud Sync</button>
+      <button class="tab" onclick="switchTab('backup', this)">Backup &amp; Import</button>
+    </div>
+  </header>
 
-  <div class="card">
-    <h2>1. Export Complete Backup (Recommended)</h2>
-    <p class="sub" style="margin-bottom:10px;"><strong>__BACKUP_SUMMARY__</strong><br/>Downloads one clean <code>.zip</code> containing formatted Markdown (<code>Journal.md</code> + per-entry <code>entries/*.md</code>), all <code>photos/</code>, all <code>audio/</code> voice memos, and a lossless <code>LightJournal-Backup.json</code> that can be re-imported right back into Journal.</p>
-    <a class="btn" href="/export/zip">Download Complete Backup (.zip)</a>
-    <div style="margin-top:10px;">
+  <section id="tab-write" class="pane active">
+    <div class="editor-grid">
+      <div class="entry-list">
+        <div class="list-head">
+          <input id="searchBox" type="text" placeholder="Search entries…" oninput="renderList()" />
+          <button onclick="newEntry()" style="margin:0;white-space:nowrap;">+ New</button>
+        </div>
+        <div id="entryList" class="list-body"></div>
+      </div>
+      <div class="editor-box">
+        <input id="edTitle" type="text" placeholder="Entry title (optional)" />
+        <div class="row3">
+          <input id="edDate" type="date" />
+          <select id="edMood">
+            <option value="NONE">Mood: None</option>
+            <option value="GRATEFUL">Grateful</option>
+            <option value="PEACEFUL">Peaceful</option>
+            <option value="JOYFUL">Joyful</option>
+            <option value="REFLECTIVE">Reflective</option>
+            <option value="DETERMINED">Determined</option>
+            <option value="TIRED">Tired</option>
+            <option value="ANXIOUS">Anxious</option>
+          </select>
+          <input id="edTags" type="text" placeholder="Tags (comma-separated, e.g. family, gratitude)" />
+        </div>
+        <div class="row">
+          <input id="edLocation" type="text" placeholder="Location (optional)" />
+          <label style="display:flex;align-items:center;gap:8px;padding:6px 4px;cursor:pointer;font-size:0.9rem;">
+            <input id="edStarred" type="checkbox" style="width:auto;margin:0;" />
+            <span>★ Starred entry</span>
+          </label>
+        </div>
+        <textarea id="edBody" placeholder="Start writing… (Cmd/Ctrl + S saves directly to your Light Phone)"></textarea>
+        <div class="ed-actions">
+          <div>
+            <button onclick="saveEntry()">Save to Phone</button>
+            <button class="sec" onclick="loadEntries()">Refresh</button>
+            <button id="delBtn" class="danger" onclick="deleteEntry()" style="display:none;">Delete</button>
+          </div>
+          <div id="edStatus" class="sub">Ready · Cmd/Ctrl+S to save</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-cloud" class="pane">
+    <div class="card">
+      <h2>2-Way Private GitHub Sync (Write Anywhere — Even Over Cellular!)</h2>
+      <p class="sub" style="margin-bottom:12px;">
+        Status: <strong id="ghCurrent">__GH_STATUS__</strong><br/>
+        Connect a <strong>private GitHub repository</strong> so your Light Phone III syncs entries automatically over <strong>cellular data or Wi-Fi</strong>. Then open the <strong>Light Web Editor</strong> in any laptop or tablet browser tab anytime — even when your Light Phone isn't plugged in and isn't on Wi-Fi!
+      </p>
+      <div class="row">
+        <div>
+          <label class="sub">Repository (owner/repo)</label>
+          <input type="text" id="ghRepo" value="__GH_REPO__" placeholder="e.g. yourname/my-light-journal" />
+        </div>
+        <div>
+          <label class="sub">Branch</label>
+          <input type="text" id="ghBranch" value="__GH_BRANCH__" placeholder="main" />
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label class="sub">Folder inside repo</label>
+          <input type="text" id="ghFolder" value="__GH_FOLDER__" placeholder="entries" />
+        </div>
+        <div>
+          <label class="sub">GitHub Personal Access Token (Fine-grained: Contents Read &amp; Write)</label>
+          <input type="password" id="ghToken" placeholder="github_pat_… (leave blank to keep existing)" />
+        </div>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;margin:4px 0 14px;cursor:pointer;font-size:0.9rem;">
+        <input type="checkbox" id="ghAutoSync" __GH_AUTOSYNC_CHECKED__ style="width:auto;margin:0;" />
+        <span>Auto-sync quietly when opening Journal on Light Phone</span>
+      </label>
+      <button onclick="saveGitHub(false)">Save GitHub Sync to Phone</button>
+      <button class="sec" onclick="saveGitHub(true)">Disconnect / Clear Token</button>
+      <div id="ghStatus" class="status"></div>
+    </div>
+  </section>
+
+  <section id="tab-backup" class="pane">
+    <div class="card">
+      <h2>1. Export Complete Backup (Recommended)</h2>
+      <p class="sub" style="margin-bottom:10px;">Downloads one clean <code>.zip</code> containing formatted Markdown (<code>Journal.md</code> + per-entry <code>entries/*.md</code>), all <code>photos/</code>, all <code>audio/</code> voice memos, and a lossless <code>LightJournal-Backup.json</code> that can be re-imported right back into Journal.</p>
+      <a class="btn" href="/export/zip">Download Complete Backup (.zip)</a>
       <a class="btn sec" href="/export/json">Text JSON Only</a>
       <a class="btn sec" href="/export/markdown">Markdown Only</a>
     </div>
-  </div>
 
-  <div class="card">
-    <h2>2. Import Backup, Day One (.zip / .json), or Notes (.md / .txt)</h2>
-    <p class="sub" style="margin-bottom:10px;">Restores Light Journal Full Backup <code>.zip</code> archives (entries, photos &amp; voice memos) as well as Day One exports and Markdown/text notes.</p>
-    <input type="file" id="journalFiles" multiple accept=".zip,.json,.md,.txt,.m4a,.mp3,.wav,.aac,.ogg" />
-    <button onclick="uploadJournal()">Import Files</button>
-    <div id="journalStatus" class="status"></div>
-  </div>
-
-  <div class="card">
-    <h2>3. Import Previous Voice Memos</h2>
-    <p class="sub" style="margin-bottom:10px;">Upload .m4a, .mp3, .wav, .aac, or .ogg memos. Filenames with YYYY-MM-DD auto-date.</p>
-    <input type="text" id="vTitle" placeholder="Entry title (optional — blank imports each file separately)" />
-    <input type="date" id="vDate" />
-    <input type="text" id="vLocation" placeholder="Location (optional)" />
-    <textarea id="vNotes" rows="2" placeholder="Notes or transcript (optional)"></textarea>
-    <input type="file" id="voiceFiles" multiple accept="audio/*,.m4a,.mp3,.wav,.aac,.ogg,.3gp,.flac" />
-    <button onclick="uploadVoice()">Import Voice Memos</button>
-    <div id="voiceStatus" class="status"></div>
-  </div>
-
-  <div class="card">
-    <h2>4. Batch Physical Journal Photos (Auto-Transcribe &amp; Auto-Date)</h2>
-    <p class="sub" style="margin-bottom:10px;">Select 1 or 50+ notebook page photos at once. With Auto-Transcribe checked, each page is transcribed immediately, dated from the handwritten date on the page, and added to your phone's Review Queue.</p>
-    <label style="display:flex;align-items:center;gap:8px;margin:8px 0 12px;cursor:pointer;">
-      <input type="checkbox" id="pAutoTranscribe" __AUTO_TRANSCRIBE_CHECKED__ style="width:auto;margin:0;" onchange="toggleManualPhotoFields()" />
-      <span><strong>Auto-transcribe &amp; auto-date each page into Review Queue</strong></span>
-    </label>
-    <div id="pManualFields">
-      <input type="text" id="pTitle" placeholder="Entry title (e.g. Summer 2024 Notebook)" />
-      <input type="date" id="pDate" />
-      <input type="text" id="pLocation" placeholder="Location (optional)" />
-      <textarea id="pNotes" rows="2" placeholder="Notes or transcript (optional)"></textarea>
+    <div class="card">
+      <h2>2. Import Backup, Day One (.zip / .json), or Notes (.md / .txt)</h2>
+      <p class="sub" style="margin-bottom:10px;">Restores Light Journal Full Backup <code>.zip</code> archives (entries, photos &amp; voice memos) as well as Day One exports and Markdown/text notes.</p>
+      <input type="file" id="journalFiles" multiple accept=".zip,.json,.md,.txt,.m4a,.mp3,.wav,.aac,.ogg" />
+      <button onclick="uploadJournal()">Import Files</button>
+      <div id="journalStatus" class="status"></div>
     </div>
-    <input type="file" id="photoFiles" multiple accept="image/*" />
-    <button onclick="uploadPhotos()">Upload Journal Photos</button>
-    <div id="photoStatus" class="status"></div>
-  </div>
 
-  <div class="card">
-    <h2>5. Voice &amp; Handwriting Transcription Key</h2>
-    <p class="sub" style="margin-bottom:10px;">Status: <strong id="tCurrent">__TRANSCRIPTION_STATUS__</strong><br/>Stored only on your Light Phone. Gemini (aistudio.google.com) offers a free tier and transcribes both voice memos and handwritten notebook photos.</p>
-    <select id="tProvider">
-      <option value="GEMINI">Google Gemini (3.8 Flash+)</option>
-      <option value="OPENAI">OpenAI (Whisper + GPT-4o-mini)</option>
-    </select>
-    <input type="password" id="tKey" placeholder="Paste API key (leave blank + Save to clear)" />
-    <button onclick="saveTranscription()">Save Key to Phone</button>
-    <div id="tStatus" class="status"></div>
-  </div>
+    <div class="card">
+      <h2>3. Import Previous Voice Memos</h2>
+      <p class="sub" style="margin-bottom:10px;">Upload .m4a, .mp3, .wav, .aac, or .ogg memos. Filenames with YYYY-MM-DD auto-date.</p>
+      <input type="text" id="vTitle" placeholder="Entry title (optional — blank imports each file separately)" />
+      <input type="date" id="vDate" />
+      <input type="text" id="vLocation" placeholder="Location (optional)" />
+      <textarea id="vNotes" rows="2" placeholder="Notes or transcript (optional)"></textarea>
+      <input type="file" id="voiceFiles" multiple accept="audio/*,.m4a,.mp3,.wav,.aac,.ogg,.3gp,.flac" />
+      <button onclick="uploadVoice()">Import Voice Memos</button>
+      <div id="voiceStatus" class="status"></div>
+    </div>
+
+    <div class="card">
+      <h2>4. Batch Physical Journal Photos (Auto-Transcribe &amp; Auto-Date)</h2>
+      <p class="sub" style="margin-bottom:10px;">Select 1 or 50+ notebook page photos at once. With Auto-Transcribe checked, each page is transcribed immediately, dated from the handwritten date on the page, and added to your phone's Review Queue.</p>
+      <label style="display:flex;align-items:center;gap:8px;margin:8px 0 12px;cursor:pointer;">
+        <input type="checkbox" id="pAutoTranscribe" __AUTO_TRANSCRIBE_CHECKED__ style="width:auto;margin:0;" onchange="toggleManualPhotoFields()" />
+        <span><strong>Auto-transcribe &amp; auto-date each page into Review Queue</strong></span>
+      </label>
+      <div id="pManualFields">
+        <input type="text" id="pTitle" placeholder="Entry title (e.g. Summer 2024 Notebook)" />
+        <input type="date" id="pDate" />
+        <input type="text" id="pLocation" placeholder="Location (optional)" />
+        <textarea id="pNotes" rows="2" placeholder="Notes or transcript (optional)"></textarea>
+      </div>
+      <input type="file" id="photoFiles" multiple accept="image/*" />
+      <button onclick="uploadPhotos()">Upload Journal Photos</button>
+      <div id="photoStatus" class="status"></div>
+    </div>
+
+    <div class="card">
+      <h2>5. Voice &amp; Handwriting Transcription Key</h2>
+      <p class="sub" style="margin-bottom:10px;">Status: <strong id="tCurrent">__TRANSCRIPTION_STATUS__</strong><br/>Stored only on your Light Phone. Gemini (aistudio.google.com) offers a free tier and transcribes both voice memos and handwritten notebook photos.</p>
+      <select id="tProvider">
+        <option value="GEMINI">Google Gemini</option>
+        <option value="OPENAI">OpenAI (Whisper + GPT-4o-mini)</option>
+      </select>
+      <input type="password" id="tKey" placeholder="Paste API key (leave blank + Save to clear)" />
+      <button onclick="saveTranscription()">Save Key to Phone</button>
+      <div id="tStatus" class="status"></div>
+    </div>
+  </section>
 
 <script>
 document.getElementById('tProvider').value = '__SELECTED_PROVIDER__';
+let entriesCache = [];
+let activeId = null;
+
+function todayIso() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return y + '-' + m + '-' + day;
+}
+
+function switchTab(id, btn) {
+  document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  if (btn) btn.classList.add('active');
+}
+
+function esc(s) {
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+async function loadEntries() {
+  try {
+    const res = await fetch('/api/entries');
+    entriesCache = await res.json();
+    renderList();
+  } catch (e) {
+    document.getElementById('edStatus').textContent = 'Error loading entries: ' + e;
+  }
+}
+
+function renderList() {
+  const q = (document.getElementById('searchBox').value || '').toLowerCase().trim();
+  const box = document.getElementById('entryList');
+  const filtered = entriesCache.filter(e => {
+    if (!q) return true;
+    return (e.title + ' ' + e.date + ' ' + e.snippet + ' ' + (e.tags || []).join(' ')).toLowerCase().includes(q);
+  });
+  if (!filtered.length) {
+    box.innerHTML = '<div style="padding:16px;color:#888;font-size:0.86rem;">No entries yet. Click + New to write.</div>';
+    return;
+  }
+  box.innerHTML = filtered.map(e => {
+    const cls = e.id === activeId ? 'entry-item active' : 'entry-item';
+    const star = e.starred ? '★ ' : '';
+    const title = e.title || '(Untitled)';
+    const badges = (e.photoCount ? ' · ' + e.photoCount + 'p' : '') + (e.audioCount ? ' · ' + e.audioCount + 'a' : '');
+    return '<div class="' + cls + '" onclick="openEntry(' + e.id + ')">' +
+      '<div class="entry-date"><span>' + esc(e.date) + esc(badges) + '</span><span>' + (e.mood !== 'NONE' ? esc(e.mood.toLowerCase()) : '') + '</span></div>' +
+      '<div class="entry-title">' + star + esc(title) + '</div>' +
+      '<div class="entry-snip">' + esc(e.snippet) + '</div>' +
+    '</div>';
+  }).join('');
+}
+
+function newEntry() {
+  activeId = null;
+  document.getElementById('edTitle').value = '';
+  document.getElementById('edDate').value = todayIso();
+  document.getElementById('edMood').value = 'NONE';
+  document.getElementById('edTags').value = '';
+  document.getElementById('edLocation').value = '';
+  document.getElementById('edStarred').checked = false;
+  document.getElementById('edBody').value = '';
+  document.getElementById('delBtn').style.display = 'none';
+  document.getElementById('edStatus').textContent = 'New entry · Cmd/Ctrl+S to save';
+  renderList();
+  document.getElementById('edBody').focus();
+}
+
+async function openEntry(id) {
+  document.getElementById('edStatus').textContent = 'Loading…';
+  try {
+    const res = await fetch('/api/entry?id=' + id);
+    if (!res.ok) throw new Error('Not found');
+    const e = await res.json();
+    activeId = e.id;
+    document.getElementById('edTitle').value = e.title || '';
+    document.getElementById('edDate').value = e.date || todayIso();
+    document.getElementById('edMood').value = e.mood || 'NONE';
+    document.getElementById('edTags').value = (e.tags || []).join(', ');
+    document.getElementById('edLocation').value = e.location || '';
+    document.getElementById('edStarred').checked = !!e.starred;
+    document.getElementById('edBody').value = e.body || '';
+    document.getElementById('delBtn').style.display = 'inline-block';
+    document.getElementById('edStatus').textContent = 'Loaded · Cmd/Ctrl+S to save';
+    renderList();
+  } catch (err) {
+    document.getElementById('edStatus').textContent = 'Error: ' + err;
+  }
+}
+
+async function saveEntry() {
+  const st = document.getElementById('edStatus');
+  st.textContent = 'Saving to phone…';
+  const tags = (document.getElementById('edTags').value || '')
+    .split(',').map(s => s.trim()).filter(Boolean);
+  const payload = {
+    id: activeId,
+    title: document.getElementById('edTitle').value,
+    date: document.getElementById('edDate').value || todayIso(),
+    mood: document.getElementById('edMood').value,
+    tags: tags,
+    location: document.getElementById('edLocation').value,
+    starred: document.getElementById('edStarred').checked,
+    body: document.getElementById('edBody').value
+  };
+  try {
+    const res = await fetch('/api/entry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const saved = await res.json();
+    activeId = saved.id;
+    document.getElementById('delBtn').style.display = 'inline-block';
+    st.textContent = 'Saved to Light Phone at ' + new Date().toLocaleTimeString();
+    await loadEntries();
+  } catch (err) {
+    st.textContent = 'Save error: ' + err;
+  }
+}
+
+async function deleteEntry() {
+  if (!activeId) return;
+  if (!confirm('Delete this journal entry from your Light Phone?')) return;
+  try {
+    await fetch('/api/entry?id=' + activeId, { method: 'DELETE' });
+    newEntry();
+    await loadEntries();
+    document.getElementById('edStatus').textContent = 'Entry deleted.';
+  } catch (err) {
+    document.getElementById('edStatus').textContent = 'Delete error: ' + err;
+  }
+}
+
+document.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+    if (document.getElementById('tab-write').classList.contains('active')) {
+      e.preventDefault();
+      saveEntry();
+    }
+  }
+});
+
+async function saveGitHub(clearToken) {
+  const st = document.getElementById('ghStatus');
+  st.textContent = 'Saving GitHub sync config…';
+  const fd = new FormData();
+  fd.append('repo', clearToken ? '' : document.getElementById('ghRepo').value);
+  fd.append('branch', document.getElementById('ghBranch').value || 'main');
+  fd.append('folder', document.getElementById('ghFolder').value || 'entries');
+  fd.append('token', clearToken ? '' : document.getElementById('ghToken').value);
+  fd.append('clearToken', clearToken ? 'true' : 'false');
+  fd.append('autoSync', document.getElementById('ghAutoSync').checked ? 'true' : 'false');
+  try {
+    const res = await fetch('/config/github', { method: 'POST', body: fd });
+    const txt = await res.text();
+    st.textContent = txt;
+    document.getElementById('ghCurrent').textContent = txt;
+    document.getElementById('ghToken').value = '';
+    if (clearToken) document.getElementById('ghRepo').value = '';
+  } catch (e) { st.textContent = 'Error: ' + e; }
+}
+
 function toggleManualPhotoFields() {
   const auto = document.getElementById('pAutoTranscribe').checked;
   document.getElementById('pManualFields').style.display = auto ? 'none' : 'block';
 }
 toggleManualPhotoFields();
+newEntry();
+loadEntries();
+
 async function uploadJournal() {
   const files = document.getElementById('journalFiles').files;
   const st = document.getElementById('journalStatus');
@@ -687,6 +1269,7 @@ async function uploadJournal() {
   try {
     const res = await fetch('/import/journal', { method: 'POST', body: fd });
     st.textContent = await res.text();
+    loadEntries();
   } catch (e) { st.textContent = 'Error: ' + e; }
 }
 async function uploadVoice() {
@@ -703,6 +1286,7 @@ async function uploadVoice() {
   try {
     const res = await fetch('/import/voice', { method: 'POST', body: fd });
     st.textContent = await res.text();
+    loadEntries();
   } catch (e) { st.textContent = 'Error: ' + e; }
 }
 async function uploadPhotos() {
@@ -712,8 +1296,6 @@ async function uploadPhotos() {
   const autoTranscribe = document.getElementById('pAutoTranscribe').checked;
   try {
     if (autoTranscribe) {
-      // Upload in smooth chunks of 4 so even 50+ high-res photos stream cleanly and
-      // transcription starts immediately on page 1 while later pages upload.
       const chunkSize = 4;
       let uploaded = 0;
       for (let i = 0; i < files.length; i += chunkSize) {
@@ -738,6 +1320,7 @@ async function uploadPhotos() {
       for (const f of files) fd.append('photo', f, f.name);
       const res = await fetch('/import/photos', { method: 'POST', body: fd });
       st.textContent = await res.text();
+      loadEntries();
     }
   } catch (e) { st.textContent = 'Error: ' + e; }
 }

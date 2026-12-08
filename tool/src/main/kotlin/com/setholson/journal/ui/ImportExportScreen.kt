@@ -25,12 +25,14 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.BackupSummary
 import com.setholson.journal.data.JournalEntryPoint
+import com.setholson.journal.data.JournalGitHubSync
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.JournalUsbSync
 import com.setholson.journal.data.PhotoTranscriptionQueue
 import com.setholson.journal.data.TranscriptionService
 import com.setholson.journal.data.WifiJournalServer
 import com.setholson.journal.model.ImportReport
+import com.setholson.journal.model.JournalSettings
 import com.setholson.journal.model.PendingTranscription
 import com.setholson.journal.model.PendingTranscriptionStatus
 import com.thelightphone.sdk.LightMedia
@@ -38,6 +40,7 @@ import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
@@ -86,6 +89,12 @@ class ImportExportViewModel(
     private val _backupSummary = MutableStateFlow(BackupSummary())
     val backupSummary: StateFlow<BackupSummary> = _backupSummary.asStateFlow()
 
+    private val _settings = MutableStateFlow(JournalSettings())
+    val settings: StateFlow<JournalSettings> = _settings.asStateFlow()
+
+    private val _isGitHubSyncing = MutableStateFlow(false)
+    val isGitHubSyncing: StateFlow<Boolean> = _isGitHubSyncing.asStateFlow()
+
     val pendingTranscriptions: StateFlow<List<PendingTranscription>> = PhotoTranscriptionQueue.items
     val isQueueProcessing: StateFlow<Boolean> = PhotoTranscriptionQueue.isProcessing
 
@@ -117,7 +126,9 @@ class ImportExportViewModel(
                     _status.value = "USB import: $parts"
                 }
             }
-            _hasTranscriptionKey.value = TranscriptionService.isConfigured(repository.getSettings())
+            val currentSettings = repository.getSettings()
+            _settings.value = currentSettings
+            _hasTranscriptionKey.value = TranscriptionService.isConfigured(currentSettings)
             _backupSummary.value = repository.getBackupSummary()
         }
     }
@@ -138,14 +149,73 @@ class ImportExportViewModel(
                     if (extras.isNotEmpty()) append(" ($extras)")
                 }
             }
+            viewModelScope.launch {
+                _backupSummary.value = repository.getBackupSummary()
+            }
         },
         onConfigSaved = { msg ->
             _status.value = msg
             viewModelScope.launch {
-                _hasTranscriptionKey.value = TranscriptionService.isConfigured(repository.getSettings())
+                val currentSettings = repository.getSettings()
+                _settings.value = currentSettings
+                _hasTranscriptionKey.value = TranscriptionService.isConfigured(currentSettings)
+                _backupSummary.value = repository.getBackupSummary()
             }
         },
     )
+
+    fun syncGitHubNow() {
+        if (_isGitHubSyncing.value) return
+        viewModelScope.launch {
+            val currentSettings = repository.getSettings()
+            if (!JournalGitHubSync.isConfigured(currentSettings)) {
+                _status.value = "Set Repo & Token first (or paste via Wi-Fi Transfer)."
+                return@launch
+            }
+            _isGitHubSyncing.value = true
+            _status.value = "Syncing with GitHub…"
+            val result = JournalGitHubSync.sync(repository, currentSettings)
+            _isGitHubSyncing.value = false
+            result.onSuccess { summary ->
+                _status.value = "GitHub: ${summary.toShortLine()}"
+                _settings.value = repository.getSettings()
+                _backupSummary.value = repository.getBackupSummary()
+            }.onFailure { err ->
+                _status.value = "GitHub sync failed: ${err.message ?: "Check connection"}"
+            }
+        }
+    }
+
+    fun updateGitHubRepo(raw: String) {
+        viewModelScope.launch {
+            val updated = repository.getSettings().copy(
+                githubRepo = JournalGitHubSync.normalizeRepoSlug(raw),
+            )
+            repository.saveSettings(updated)
+            _settings.value = updated
+            _status.value = if (updated.githubRepo.isBlank()) "Cleared GitHub repo." else "Repo: ${updated.githubRepo}"
+        }
+    }
+
+    fun updateGitHubToken(raw: String) {
+        viewModelScope.launch {
+            val trimmed = raw.trim()
+            val updated = repository.getSettings().copy(githubToken = trimmed)
+            repository.saveSettings(updated)
+            _settings.value = updated
+            _status.value = if (trimmed.isBlank()) "Cleared GitHub token." else "Token saved (${JournalGitHubSync.maskToken(trimmed)})."
+        }
+    }
+
+    fun toggleGitHubAutoSync() {
+        viewModelScope.launch {
+            val cur = repository.getSettings()
+            val updated = cur.copy(githubAutoSync = !cur.githubAutoSync)
+            repository.saveSettings(updated)
+            _settings.value = updated
+            _status.value = if (updated.githubAutoSync) "Auto-sync on launch enabled." else "Auto-sync on launch paused."
+        }
+    }
 
     fun startServer() {
         val result = wifiServer.start()
@@ -282,6 +352,8 @@ class ImportExportScreen(
         val selectedIds by viewModel.selectedImageIds.collectAsState()
         val hasTranscriptionKey by viewModel.hasTranscriptionKey.collectAsState()
         val backupSummary by viewModel.backupSummary.collectAsState()
+        val settings by viewModel.settings.collectAsState()
+        val isGitHubSyncing by viewModel.isGitHubSyncing.collectAsState()
         val pendingTranscriptions by viewModel.pendingTranscriptions.collectAsState()
         val isQueueProcessing by viewModel.isQueueProcessing.collectAsState()
 
@@ -290,6 +362,7 @@ class ImportExportScreen(
             val bg = LightThemeTokens.colors.background
             val startPad = 10.dp
             val sidePad = 4.dp
+            val ghReady = JournalGitHubSync.isConfigured(settings)
 
             Box(
                 modifier = Modifier
@@ -305,7 +378,7 @@ class ImportExportScreen(
                             icon = LightIcons.BACK,
                             onClick = { goBack() },
                         ),
-                        center = LightTopBarCenter.Text("Backup & Import"),
+                        center = LightTopBarCenter.Text("Sync, Backup & Import"),
                         modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                     )
 
@@ -361,7 +434,7 @@ class ImportExportScreen(
                         }
 
                         LightText(
-                            text = "USB DASHBOARD & CLOUD BACKUP",
+                            text = "GITHUB CLOUD SYNC (CELLULAR & WI-FI)",
                             variant = LightTextVariant.Detail,
                             lighten = true,
                             modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
@@ -370,19 +443,151 @@ class ImportExportScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(end = sidePad, bottom = 12.dp)
+                                .padding(end = sidePad, bottom = 14.dp)
                                 .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-                                .padding(10.dp),
+                                .padding(12.dp),
                         ) {
-                            LightText(
-                                text = "Plug into your computer and open the Light Dashboard: drop Day One ZIPs, notes, voice memos, or journal photos into Import, browse Journal Backup, or click Create Backup ZIP.",
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                            )
+                            if (ghReady) {
+                                LightText(
+                                    text = "Repo: ${JournalGitHubSync.normalizeRepoSlug(settings.githubRepo)}",
+                                    variant = LightTextVariant.Detail,
+                                )
+                                Spacer(modifier = Modifier.height(3.dp))
+                                LightText(
+                                    text = "2-way Markdown sync over cellular or Wi-Fi. Write from any laptop tab via Light Web Editor.",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(content, RoundedCornerShape(5.dp))
+                                        .lightClickable { viewModel.syncGitHubNow() }
+                                        .padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = if (isGitHubSyncing) "Syncing…" else "Sync Now",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = bg,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
+                                            .lightClickable { viewModel.toggleGitHubAutoSync() }
+                                            .padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        LightText(
+                                            text = if (settings.githubAutoSync) "Auto: On" else "Auto: Off",
+                                            variant = LightTextVariant.Detail,
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
+                                            .lightClickable {
+                                                editText(
+                                                    title = "GitHub Repo (owner/repo)",
+                                                    text = settings.githubRepo,
+                                                    singleLine = true,
+                                                    autoCapitalize = false,
+                                                    submitLabel = "Save",
+                                                ) { result ->
+                                                    if (result is LightTextEditResult.Submitted) {
+                                                        viewModel.updateGitHubRepo(result.text)
+                                                    }
+                                                }
+                                            }
+                                            .padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        LightText(text = "Edit Repo", variant = LightTextVariant.Detail)
+                                    }
+                                }
+                            } else {
+                                LightText(
+                                    text = "Sync journal entries as Markdown to a private GitHub repo over cellular or Wi-Fi — write from any laptop browser anytime.",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .border(1.dp, content.copy(alpha = 0.65f), RoundedCornerShape(5.dp))
+                                            .lightClickable {
+                                                editText(
+                                                    title = "GitHub Repo (owner/repo)",
+                                                    text = settings.githubRepo,
+                                                    singleLine = true,
+                                                    autoCapitalize = false,
+                                                    submitLabel = "Save",
+                                                ) { result ->
+                                                    if (result is LightTextEditResult.Submitted) {
+                                                        viewModel.updateGitHubRepo(result.text)
+                                                    }
+                                                }
+                                            }
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        LightText(
+                                            text = if (settings.githubRepo.isBlank()) "Set Repo" else "Repo ✓",
+                                            variant = LightTextVariant.Detail,
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .border(1.dp, content.copy(alpha = 0.65f), RoundedCornerShape(5.dp))
+                                            .lightClickable {
+                                                editText(
+                                                    title = "GitHub Token",
+                                                    text = settings.githubToken,
+                                                    singleLine = true,
+                                                    autoCapitalize = false,
+                                                    submitLabel = "Save",
+                                                ) { result ->
+                                                    if (result is LightTextEditResult.Submitted) {
+                                                        viewModel.updateGitHubToken(result.text)
+                                                    }
+                                                }
+                                            }
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        LightText(
+                                            text = if (settings.githubToken.isBlank()) "Set Token" else "Token ✓",
+                                            variant = LightTextVariant.Detail,
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                LightText(
+                                    text = "Tip: Start Wi-Fi Browser below to paste your token from a laptop in 5 seconds.",
+                                    variant = LightTextVariant.Detail,
+                                    lighten = true,
+                                )
+                            }
                         }
 
                         LightText(
-                            text = "WI-FI BACKUP & TRANSFER",
+                            text = "WI-FI BROWSER EDITOR & BACKUP",
                             variant = LightTextVariant.Detail,
                             lighten = true,
                             modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
@@ -403,7 +608,7 @@ class ImportExportScreen(
                             )
                             if (serverUrl != null) {
                                 LightText(
-                                    text = "Open in your computer browser on the same Wi-Fi to download Complete Backup (.zip) or upload files:",
+                                    text = "Open in your computer browser on the same Wi-Fi to write/edit live, paste GitHub sync token, or download Complete Backup (.zip):",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                 )
@@ -427,7 +632,7 @@ class ImportExportScreen(
                                 }
                             } else {
                                 LightText(
-                                    text = "1-click Complete Backup (.zip with Markdown, photos & voice memos), imports, and transcription key.",
+                                    text = "Live laptop browser editor, easy GitHub token paste, 1-click Complete Backup (.zip), and Day One / photo imports.",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                 )
@@ -441,13 +646,35 @@ class ImportExportScreen(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = "Start Backup & Transfer",
+                                        text = "Start Wi-Fi Browser",
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = bg,
                                     )
                                 }
                             }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+                        LightText(
+                            text = "USB DASHBOARD & CLOUD BACKUP",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = sidePad, bottom = 14.dp)
+                                .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                .padding(10.dp),
+                        ) {
+                            LightText(
+                                text = "Plug into your computer and open the Light Dashboard: drop Day One ZIPs, notes, voice memos, or journal photos into Import, browse Journal Backup, or click Create Backup ZIP.",
+                                variant = LightTextVariant.Detail,
+                                lighten = true,
+                            )
                         }
 
                         Spacer(modifier = Modifier.height(16.dp))

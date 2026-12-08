@@ -66,6 +66,12 @@ data class JournalSettings(
     val showPromptOnHome: Boolean = false,
     val autoTagEntries: Boolean = true,
     val customTags: List<String> = emptyList(),
+    val githubRepo: String = "",
+    val githubBranch: String = "main",
+    val githubFolder: String = "entries",
+    val githubToken: String = "",
+    val githubAutoSync: Boolean = true,
+    val githubLastSyncEpochMs: Long = 0L,
 )
 
 enum class PendingTranscriptionStatus {

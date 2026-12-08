@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalEntryPoint
+import com.setholson.journal.data.JournalGitHubSync
 import com.setholson.journal.data.JournalReminderScheduler
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.JournalUsbSync
@@ -176,6 +177,8 @@ class HomeViewModel(
 
     private var usbListenerStarted = false
 
+    private var autoSyncRunning = false
+
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
         if (!appliedDefaultOledDark) {
@@ -206,6 +209,22 @@ class HomeViewModel(
             val s = repository.getSettings()
             _settings.value = s
             JournalReminderScheduler.sync(lightContext, s)
+            if (!autoSyncRunning && JournalGitHubSync.shouldAutoSync(s)) {
+                autoSyncRunning = true
+                launch {
+                    try {
+                        val res = JournalGitHubSync.sync(repository, s)
+                        val summary = res.getOrNull()
+                        if (summary != null && (summary.pulled > 0 || summary.deletedLocal > 0 || summary.conflicts > 0)) {
+                            _entries.value = repository.getAllEntries()
+                            _onThisDay.value = repository.getOnThisDayEntries()
+                        }
+                        _settings.value = repository.getSettings()
+                    } finally {
+                        autoSyncRunning = false
+                    }
+                }
+            }
         }
     }
 

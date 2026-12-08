@@ -1,0 +1,106 @@
+package com.setholson.journal
+
+import com.setholson.journal.data.JournalGitHubSync
+import com.setholson.journal.data.JournalGitHubSyncSummary
+import com.setholson.journal.model.JournalEntry
+import com.setholson.journal.model.JournalMood
+import com.setholson.journal.model.JournalSettings
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class GitHubSyncAndEditorTest {
+
+    @Test
+    fun formatAndParseEntryMarkdown_roundTripsAllFieldsAndPreservesLocalAttachments() {
+        val original = JournalEntry(
+            id = 42L,
+            externalId = "lj-12ab34cd",
+            createdAtEpochMs = 1796684400000L,
+            updatedAtEpochMs = 1796685000000L,
+            year = 2026,
+            month = 12,
+            dayOfMonth = 7,
+            title = "Quiet Morning: Snow & Gratitude",
+            body = "Woke up early before sunrise.\n\nFelt peaceful walking outside.",
+            mood = JournalMood.GRATEFUL,
+            tags = listOf("gratitude", "morning", "family"),
+            locationName = "Provo, UT",
+            weatherSummary = "34°F Clear",
+            circumstances = "Quiet Morning",
+            photoFiles = listOf("photo_1.jpg"),
+            audioFiles = listOf("memo_1.m4a"),
+            starred = true,
+            sourceApp = "Light Journal",
+        )
+
+        val markdown = JournalGitHubSync.formatEntryMarkdown(original)
+        val parsed = JournalGitHubSync.parseEntryMarkdown(
+            relPath = "2026-12-07_lj-12ab34cd.md",
+            rawContent = markdown,
+            existingEntry = original,
+        )
+
+        assertEquals(42L, parsed.id)
+        assertEquals("lj-12ab34cd", parsed.externalId)
+        assertEquals("Quiet Morning: Snow & Gratitude", parsed.title)
+        assertEquals("Woke up early before sunrise.\n\nFelt peaceful walking outside.", parsed.body)
+        assertEquals(JournalMood.GRATEFUL, parsed.mood)
+        assertEquals(listOf("gratitude", "morning", "family"), parsed.tags)
+        assertEquals("Provo, UT", parsed.locationName)
+        assertEquals("34°F Clear", parsed.weatherSummary)
+        assertEquals("Quiet Morning", parsed.circumstances)
+        assertTrue(parsed.starred)
+        assertEquals(listOf("photo_1.jpg"), parsed.photoFiles)
+        assertEquals(listOf("memo_1.m4a"), parsed.audioFiles)
+    }
+
+    @Test
+    fun parseEntryMarkdown_handlesPlainMarkdownWithoutFrontmatter() {
+        val raw = "# Sunday Reflection\n\nTyped this from a laptop browser tab while traveling.\n"
+        val parsed = JournalGitHubSync.parseEntryMarkdown("2026-12-06_sunday-reflection.md", raw)
+
+        assertEquals("Sunday Reflection", parsed.title)
+        assertEquals("Typed this from a laptop browser tab while traveling.", parsed.body)
+        assertEquals(2026, parsed.year)
+        assertEquals(12, parsed.month)
+        assertEquals(6, parsed.dayOfMonth)
+        assertEquals("gh:2026-12-06_sunday-reflection", parsed.externalId)
+    }
+
+    @Test
+    fun gitBlobSha_matchesStandardGitSha1() {
+        // Git hash-object for "hello\n" is ce013625030ba8dba906f756967f9e9ca394464a
+        val sha = JournalGitHubSync.gitBlobSha("hello\n".toByteArray(Charsets.UTF_8))
+        assertEquals("ce013625030ba8dba906f756967f9e9ca394464a", sha)
+    }
+
+    @Test
+    fun configAndAutoSyncThrottling_workAsExpected() {
+        val empty = JournalSettings()
+        assertFalse(JournalGitHubSync.isConfigured(empty))
+        assertFalse(JournalGitHubSync.shouldAutoSync(empty, 1_000_000L))
+
+        val configured = JournalSettings(
+            githubRepo = "https://github.com/seth/my-journal.git",
+            githubToken = "github_pat_1234567890abcdef",
+            githubAutoSync = true,
+            githubLastSyncEpochMs = 1_000_000L,
+        )
+        assertEquals("seth/my-journal", JournalGitHubSync.normalizeRepoSlug(configured.githubRepo))
+        assertTrue(JournalGitHubSync.isConfigured(configured))
+        assertFalse(JournalGitHubSync.shouldAutoSync(configured, 1_060_000L)) // only 1m elapsed
+        assertTrue(JournalGitHubSync.shouldAutoSync(configured, 1_130_000L)) // > 2m elapsed
+        assertEquals("gith…cdef", JournalGitHubSync.maskToken(configured.githubToken))
+    }
+
+    @Test
+    fun syncSummaryFormatting_isConcise() {
+        assertEquals("Up to date", JournalGitHubSyncSummary().toShortLine())
+        assertEquals(
+            "Synced (↓2 · ↑1)",
+            JournalGitHubSyncSummary(pulled = 2, pushed = 1).toShortLine(),
+        )
+    }
+}

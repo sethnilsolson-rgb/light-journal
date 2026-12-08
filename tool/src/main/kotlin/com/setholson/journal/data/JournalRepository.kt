@@ -87,6 +87,11 @@ class JournalRepository(
         database.journalDao().getEntryById(id)?.toModel()
     }
 
+    suspend fun getEntryByExternalId(externalId: String): JournalEntry? = withContext(Dispatchers.IO) {
+        if (externalId.isBlank()) return@withContext null
+        database.journalDao().getEntryByExternalId(externalId)?.toModel()
+    }
+
     suspend fun getOnThisDayEntries(now: Calendar = Calendar.getInstance()): List<JournalEntry> =
         withContext(Dispatchers.IO) {
             val year = now.get(Calendar.YEAR)
@@ -141,6 +146,18 @@ class JournalRepository(
         val cal = Calendar.getInstance().apply { timeInMillis = entry.createdAtEpochMs }
         val normalized = entry.copy(
             updatedAtEpochMs = now,
+            year = cal.get(Calendar.YEAR),
+            month = cal.get(Calendar.MONTH) + 1,
+            dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
+        )
+        val id = database.journalDao().upsertEntry(normalized.toEntity())
+        JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+        id
+    }
+
+    suspend fun upsertSyncedEntry(entry: JournalEntry): Long = withContext(Dispatchers.IO) {
+        val cal = Calendar.getInstance().apply { timeInMillis = entry.createdAtEpochMs }
+        val normalized = entry.copy(
             year = cal.get(Calendar.YEAR),
             month = cal.get(Calendar.MONTH) + 1,
             dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
