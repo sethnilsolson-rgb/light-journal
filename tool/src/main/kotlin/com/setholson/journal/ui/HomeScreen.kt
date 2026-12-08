@@ -209,7 +209,12 @@ class HomeViewModel(
             val s = repository.getSettings()
             _settings.value = s
             JournalReminderScheduler.sync(lightContext, s)
-            if (!autoSyncRunning && JournalGitHubSync.shouldAutoSync(s)) {
+            val hasUnsyncedLegacyEntries = _entries.value.any { it.externalId.isBlank() }
+            if (!autoSyncRunning &&
+                s.githubAutoSync &&
+                JournalGitHubSync.isConfigured(s) &&
+                (JournalGitHubSync.shouldAutoSync(s) || hasUnsyncedLegacyEntries)
+            ) {
                 autoSyncRunning = true
                 launch {
                     try {

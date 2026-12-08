@@ -148,6 +148,7 @@ class JournalRepository internal constructor(
         val now = System.currentTimeMillis()
         val cal = Calendar.getInstance().apply { timeInMillis = entry.createdAtEpochMs }
         val normalized = entry.copy(
+            externalId = entry.externalId.ifBlank { JournalGitHubSync.stableExternalId("") },
             updatedAtEpochMs = now,
             year = cal.get(Calendar.YEAR),
             month = cal.get(Calendar.MONTH) + 1,
@@ -155,10 +156,11 @@ class JournalRepository internal constructor(
         )
         val id = dao.upsertEntry(normalized.toEntity())
         JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+        JournalGitHubSync.triggerBackgroundSync(this@JournalRepository)
         id
     }
 
-    suspend fun upsertSyncedEntry(entry: JournalEntry): Long = withContext(Dispatchers.IO) {
+    suspend fun upsertSyncedEntry(entry: JournalEntry, syncMirror: Boolean = true): Long = withContext(Dispatchers.IO) {
         val cal = Calendar.getInstance().apply { timeInMillis = entry.createdAtEpochMs }
         val normalized = entry.copy(
             year = cal.get(Calendar.YEAR),
@@ -166,7 +168,9 @@ class JournalRepository internal constructor(
             dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
         )
         val id = dao.upsertEntry(normalized.toEntity())
-        JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+        if (syncMirror) {
+            JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+        }
         id
     }
 
@@ -175,10 +179,15 @@ class JournalRepository internal constructor(
         val updated = existing.copy(starred = !existing.starred, updatedAtEpochMs = System.currentTimeMillis())
         dao.upsertEntry(updated)
         JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+        JournalGitHubSync.triggerBackgroundSync(this@JournalRepository)
         updated.toModel()
     }
 
-    suspend fun deleteEntry(entryId: Long) = withContext(Dispatchers.IO) {
+    suspend fun deleteEntry(
+        entryId: Long,
+        triggerCloudSync: Boolean = true,
+        syncMirror: Boolean = true,
+    ) = withContext(Dispatchers.IO) {
         val existing = dao.getEntryById(entryId)?.toModel()
         dao.deleteEntry(entryId)
         if (existing != null) {
@@ -196,7 +205,12 @@ class JournalRepository internal constructor(
                 }
             }
         }
-        JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+        if (syncMirror) {
+            JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+        }
+        if (triggerCloudSync) {
+            JournalGitHubSync.triggerBackgroundSync(this@JournalRepository)
+        }
     }
 
     // -------------------------------------------------------------------------

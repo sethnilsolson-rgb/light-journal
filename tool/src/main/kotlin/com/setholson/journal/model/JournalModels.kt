@@ -72,6 +72,7 @@ data class JournalSettings(
     val githubToken: String = "",
     val githubAutoSync: Boolean = true,
     val githubLastSyncEpochMs: Long = 0L,
+    val githubLastSyncStatus: String = "",
 )
 
 enum class PendingTranscriptionStatus {

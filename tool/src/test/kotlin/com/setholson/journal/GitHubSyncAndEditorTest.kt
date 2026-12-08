@@ -103,4 +103,37 @@ class GitHubSyncAndEditorTest {
             JournalGitHubSyncSummary(pulled = 2, pushed = 1).toShortLine(),
         )
     }
+
+    @Test
+    fun sanitizeToken_stripsQuotesBearerPrefixAndWhitespace() {
+        assertEquals(
+            "github_pat_abc123XYZ",
+            JournalGitHubSync.sanitizeToken("  \"Bearer github_pat_abc123XYZ\n\"  "),
+        )
+        assertEquals(
+            "ghp_99887766",
+            JournalGitHubSync.sanitizeToken("token ghp_9988\u200B7766 "),
+        )
+    }
+
+    @Test
+    fun uniqueRelativePathForEntry_disambiguatesLongExternalIdCollisions() {
+        val longPrefix = "imported-journal-backup-2026-12-07-very-long-identifier"
+        val e1 = JournalEntry(
+            id = 10L,
+            externalId = "${longPrefix}-one",
+            createdAtEpochMs = 1796684400000L,
+            updatedAtEpochMs = 1796684400000L,
+            year = 2026,
+            month = 12,
+            dayOfMonth = 7,
+        )
+        val e2 = e1.copy(id = 11L, externalId = "${longPrefix}-two")
+        val used = mutableSetOf<String>()
+        val p1 = JournalGitHubSync.uniqueRelativePathForEntry(e1, e1.externalId, used)
+        used += p1
+        val p2 = JournalGitHubSync.uniqueRelativePathForEntry(e2, e2.externalId, used)
+        assertFalse(p1 == p2)
+        assertTrue(p2.endsWith("-e11.md"))
+    }
 }

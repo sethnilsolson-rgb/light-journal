@@ -226,11 +226,15 @@ class ImportExportViewModel(
 
     fun updateGitHubToken(raw: String) {
         viewModelScope.launch {
-            val trimmed = raw.trim()
-            val updated = repository.getSettings().copy(githubToken = trimmed)
+            val cleaned = JournalGitHubSync.sanitizeToken(raw)
+            val updated = repository.getSettings().copy(githubToken = cleaned)
             repository.saveSettings(updated)
             _settings.value = updated
-            _status.value = if (trimmed.isBlank()) "Cleared GitHub token." else "Token saved (${JournalGitHubSync.maskToken(trimmed)})."
+            _status.value = if (cleaned.isBlank()) {
+                "Cleared GitHub token."
+            } else {
+                "Token saved (${JournalGitHubSync.maskToken(cleaned)}, ${cleaned.length} chars)."
+            }
         }
     }
 
@@ -477,16 +481,25 @@ class ImportExportScreen(
                                 .padding(12.dp),
                         ) {
                             if (ghReady) {
+                                val cleanTok = JournalGitHubSync.sanitizeToken(settings.githubToken)
                                 LightText(
                                     text = "Repo: ${JournalGitHubSync.normalizeRepoSlug(settings.githubRepo)}",
                                     variant = LightTextVariant.Detail,
                                 )
-                                Spacer(modifier = Modifier.height(3.dp))
+                                Spacer(modifier = Modifier.height(2.dp))
                                 LightText(
-                                    text = "2-way Markdown sync over cellular or Wi-Fi. Write from any laptop tab via Light Web Editor.",
+                                    text = "Token: ${JournalGitHubSync.maskToken(cleanTok)} (${cleanTok.length} chars)",
                                     variant = LightTextVariant.Detail,
                                     lighten = true,
                                 )
+                                if (settings.githubLastSyncStatus.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    LightText(
+                                        text = "Last: ${settings.githubLastSyncStatus}",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                    )
+                                }
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Box(
                                     modifier = Modifier
@@ -542,6 +555,28 @@ class ImportExportScreen(
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         LightText(text = "Edit Repo", variant = LightTextVariant.Detail)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
+                                            .lightClickable {
+                                                editText(
+                                                    title = "GitHub Token",
+                                                    text = "",
+                                                    singleLine = true,
+                                                    autoCapitalize = false,
+                                                    submitLabel = "Save",
+                                                ) { result ->
+                                                    if (result is LightTextEditResult.Submitted) {
+                                                        viewModel.updateGitHubToken(result.text)
+                                                    }
+                                                }
+                                            }
+                                            .padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        LightText(text = "Edit Token", variant = LightTextVariant.Detail)
                                     }
                                 }
                             } else {

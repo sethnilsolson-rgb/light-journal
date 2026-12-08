@@ -188,8 +188,10 @@ class WifiJournalServer(
                         "Not configured"
                     }
                     val ghConfigured = JournalGitHubSync.isConfigured(settings)
+                    val cleanTokenLen = JournalGitHubSync.sanitizeToken(settings.githubToken).length
                     val ghStatusLine = if (ghConfigured) {
-                        "Connected to ${JournalGitHubSync.normalizeRepoSlug(settings.githubRepo)} (${settings.githubBranch.ifBlank { "main" }}/${settings.githubFolder.ifBlank { "entries" }}, token ${JournalGitHubSync.maskToken(settings.githubToken)})"
+                        val lastPart = settings.githubLastSyncStatus.takeIf { it.isNotBlank() }?.let { " · Last: $it" } ?: ""
+                        "Connected to ${JournalGitHubSync.normalizeRepoSlug(settings.githubRepo)} (${settings.githubBranch.ifBlank { "main" }}/${settings.githubFolder.ifBlank { "entries" }}, token ${JournalGitHubSync.maskToken(settings.githubToken)} [$cleanTokenLen chars])$lastPart"
                     } else {
                         "Not configured"
                     }
@@ -272,6 +274,9 @@ class WifiJournalServer(
                 }
                 method == "POST" && path == "/config/github" -> {
                     handleGitHubConfig(input, output, contentType, contentLength)
+                }
+                method == "POST" && path == "/api/github/sync" -> {
+                    handleGitHubSyncNow(output)
                 }
                 method == "GET" && path == "/export/zip" -> {
                     val entries = repository.getAllEntries()
@@ -445,10 +450,11 @@ class WifiJournalServer(
 
         val current = repository.getSettings()
         val normalizedRepo = JournalGitHubSync.normalizeRepoSlug(repoRaw)
+        val cleanTokenRaw = JournalGitHubSync.sanitizeToken(tokenRaw)
         val newToken = when {
             clearToken -> ""
-            tokenRaw.isNotEmpty() -> tokenRaw
-            else -> current.githubToken
+            cleanTokenRaw.isNotEmpty() -> cleanTokenRaw
+            else -> JournalGitHubSync.sanitizeToken(current.githubToken)
         }
         val updated = current.copy(
             githubRepo = normalizedRepo,
@@ -460,7 +466,16 @@ class WifiJournalServer(
         repository.saveSettings(updated)
 
         val summary = if (JournalGitHubSync.isConfigured(updated)) {
-            "Saved GitHub Sync (${updated.githubRepo}, token ${JournalGitHubSync.maskToken(updated.githubToken)}). Tap Sync Now on your Light Phone!"
+            val syncRes = JournalGitHubSync.sync(repository, updated)
+            val masked = "${JournalGitHubSync.maskToken(updated.githubToken)} (${updated.githubToken.length} chars)"
+            syncRes.fold(
+                onSuccess = { s ->
+                    "Saved & Synced (${updated.githubRepo}, token $masked) — ${s.toShortLine()}!"
+                },
+                onFailure = { err ->
+                    "Saved (${updated.githubRepo}, token $masked), but sync failed: ${err.message ?: "Check connection"}"
+                },
+            )
         } else if (clearToken || (normalizedRepo.isEmpty() && newToken.isEmpty())) {
             "Cleared GitHub Sync settings."
         } else {
@@ -468,6 +483,21 @@ class WifiJournalServer(
         }
         onConfigSaved(summary)
         sendResponse(output, 200, "text/plain; charset=utf-8", summary.toByteArray(Charsets.UTF_8))
+    }
+
+    private suspend fun handleGitHubSyncNow(output: OutputStream) {
+        val current = repository.getSettings()
+        if (!JournalGitHubSync.isConfigured(current)) {
+            sendResponse(output, 400, "text/plain; charset=utf-8", "Save a GitHub repo and token first.".toByteArray(Charsets.UTF_8))
+            return
+        }
+        val res = JournalGitHubSync.sync(repository, current)
+        val msg = res.fold(
+            onSuccess = { s -> "GitHub Sync complete (${current.githubRepo}): ${s.toShortLine()}" },
+            onFailure = { err -> "GitHub Sync failed: ${err.message ?: "Check connection"}" },
+        )
+        onConfigSaved(msg)
+        sendResponse(output, if (res.isSuccess) 200 else 502, "text/plain; charset=utf-8", msg.toByteArray(Charsets.UTF_8))
     }
 
     private suspend fun handleJournalImport(
@@ -1124,28 +1154,29 @@ class WifiJournalServer(
       <div class="row">
         <div>
           <label class="sub">Repository (owner/repo)</label>
-          <input type="text" id="ghRepo" value="__GH_REPO__" placeholder="e.g. yourname/my-light-journal" />
+          <input type="text" id="ghRepo" value="__GH_REPO__" placeholder="e.g. yourname/my-light-journal" autocomplete="off" spellcheck="false" />
         </div>
         <div>
           <label class="sub">Branch</label>
-          <input type="text" id="ghBranch" value="__GH_BRANCH__" placeholder="main" />
+          <input type="text" id="ghBranch" value="__GH_BRANCH__" placeholder="main" autocomplete="off" spellcheck="false" />
         </div>
       </div>
       <div class="row">
         <div>
           <label class="sub">Folder inside repo</label>
-          <input type="text" id="ghFolder" value="__GH_FOLDER__" placeholder="entries" />
+          <input type="text" id="ghFolder" value="__GH_FOLDER__" placeholder="entries" autocomplete="off" spellcheck="false" />
         </div>
         <div>
           <label class="sub">GitHub Personal Access Token (Fine-grained: Contents Read &amp; Write)</label>
-          <input type="password" id="ghToken" placeholder="github_pat_… (leave blank to keep existing)" />
+          <input type="password" id="ghToken" placeholder="github_pat_… (leave blank to keep existing)" autocomplete="new-password" spellcheck="false" />
         </div>
       </div>
       <label style="display:flex;align-items:center;gap:8px;margin:4px 0 14px;cursor:pointer;font-size:0.9rem;">
         <input type="checkbox" id="ghAutoSync" __GH_AUTOSYNC_CHECKED__ style="width:auto;margin:0;" />
-        <span>Auto-sync quietly when opening Journal on Light Phone</span>
+        <span>Auto-sync quietly when opening Journal or saving entries on Light Phone</span>
       </label>
-      <button onclick="saveGitHub(false)">Save GitHub Sync to Phone</button>
+      <button onclick="saveGitHub(false)">Save &amp; Sync All Entries Now</button>
+      <button class="sec" onclick="syncGitHubNow()">Sync Now</button>
       <button class="sec" onclick="saveGitHub(true)">Disconnect / Clear Token</button>
       <div id="ghStatus" class="status"></div>
     </div>
@@ -1363,7 +1394,7 @@ document.addEventListener('keydown', e => {
 
 async function saveGitHub(clearToken) {
   const st = document.getElementById('ghStatus');
-  st.textContent = 'Saving GitHub sync config…';
+  st.textContent = clearToken ? 'Clearing GitHub config…' : 'Saving config & syncing all entries with GitHub…';
   const fd = new FormData();
   fd.append('repo', clearToken ? '' : document.getElementById('ghRepo').value);
   fd.append('branch', document.getElementById('ghBranch').value || 'main');
@@ -1378,7 +1409,20 @@ async function saveGitHub(clearToken) {
     document.getElementById('ghCurrent').textContent = txt;
     document.getElementById('ghToken').value = '';
     if (clearToken) document.getElementById('ghRepo').value = '';
+    else await loadEntries();
   } catch (e) { st.textContent = 'Error: ' + e; }
+}
+
+async function syncGitHubNow() {
+  const st = document.getElementById('ghStatus');
+  st.textContent = 'Syncing all journal entries with GitHub…';
+  try {
+    const res = await fetch('/api/github/sync', { method: 'POST' });
+    const txt = await res.text();
+    st.textContent = txt;
+    document.getElementById('ghCurrent').textContent = txt;
+    await loadEntries();
+  } catch (e) { st.textContent = 'Sync error: ' + e; }
 }
 
 function toggleManualPhotoFields() {
