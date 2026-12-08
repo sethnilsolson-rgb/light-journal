@@ -1,7 +1,10 @@
 package com.setholson.journal.ui
 
 import android.graphics.BitmapFactory
+import android.os.SystemClock
+import android.view.KeyEvent
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -14,8 +17,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -23,7 +29,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -32,7 +40,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.thelightphone.sdk.ui.designVerticalPxToSp
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.TranscriptionResult
@@ -277,9 +290,25 @@ class EntryDetailScreen(
 ) : LightScreen<Unit, EntryDetailViewModel>(sealedActivity) {
 
     private val repository = JournalRepository.open(lightContext)
+    private val wheelBridge = WheelHardwareBridge()
 
     override val viewModelClass: Class<EntryDetailViewModel>
         get() = EntryDetailViewModel::class.java
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyDown(keyCode, event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyMultiple(keyCode, repeatCount)) return true
+        return super.onKeyMultiple(keyCode, repeatCount, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyUp(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override fun createViewModel() = EntryDetailViewModel(
         repository = repository,
@@ -300,6 +329,74 @@ class EntryDetailScreen(
         val playerPositionMs by viewModel.playerPositionMs.collectAsState()
         val playerDurationMs by viewModel.playerDurationMs.collectAsState()
         var zoomedPhotoName by remember { mutableStateOf<String?>(null) }
+
+        var wheelReaderActive by remember { mutableStateOf(false) }
+        val wheelScrollState = rememberScrollState()
+        val smoothScroller = remember { SmoothWheelScrollEngine() }
+        val coroutineScope = rememberCoroutineScope()
+        var glideJob by remember { mutableStateOf<Job?>(null) }
+        val density = LocalDensity.current
+        val baseStepPx = with(density) { 16.dp.toPx() }
+
+        LaunchedEffect(wheelReaderActive) {
+            wheelBridge.captureTurns = wheelReaderActive
+            if (!wheelReaderActive) {
+                glideJob?.cancel()
+                smoothScroller.reset()
+            }
+        }
+
+        fun pulseWheelScroll(direction: Int) {
+            val needsGlide = smoothScroller.onPulse(
+                direction = direction,
+                nowMs = SystemClock.uptimeMillis(),
+                actualScrollPx = wheelScrollState.value.toFloat(),
+                maxScrollPx = wheelScrollState.maxValue.toFloat(),
+                baseStepPx = baseStepPx,
+                isGliding = glideJob?.isActive == true,
+                accelerationEnabled = true,
+            )
+            if (needsGlide && glideJob?.isActive != true) {
+                glideJob = coroutineScope.launch {
+                    wheelScrollState.scroll(MutatePriority.Default) {
+                        var lastNanos = 0L
+                        while (true) {
+                            val nowNanos = withFrameNanos { it }
+                            val dt = if (lastNanos == 0L) 1f / 60f else ((nowNanos - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                            lastNanos = nowNanos
+                            smoothScroller.stepFrame(dt, wheelScrollState.maxValue.toFloat())
+                            val targetInt = smoothScroller.currentPx.roundToInt().coerceIn(0, wheelScrollState.maxValue)
+                            val delta = targetInt - wheelScrollState.value
+                            if (delta != 0) scrollBy(delta.toFloat())
+                            if (smoothScroller.isSettled) break
+                        }
+                    }
+                }
+            }
+        }
+
+        WheelGestureEffect(
+            bridge = wheelBridge,
+            onTurnUp = { if (wheelReaderActive) pulseWheelScroll(-1) },
+            onTurnDown = { if (wheelReaderActive) pulseWheelScroll(1) },
+            onSingleClick = {
+                if (!wheelReaderActive) return@WheelGestureEffect
+                val cur = entry ?: return@WheelGestureEffect
+                val firstAudio = cur.audioFiles.firstOrNull()
+                if (firstAudio != null) {
+                    viewModel.togglePlayAudio(firstAudio)
+                } else {
+                    viewModel.toggleStar()
+                }
+            },
+            onDoubleClick = {
+                if (wheelReaderActive) {
+                    wheelReaderActive = false
+                    goBack()
+                }
+            },
+            onTripleClick = { wheelReaderActive = !wheelReaderActive },
+        )
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -575,6 +672,102 @@ class EntryDetailScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+
+                if (wheelReaderActive && entry != null) {
+                    val cur = entry!!
+                    val dateFmtWheel = remember { SimpleDateFormat("EEE, MMM d, yyyy", Locale.US) }
+                    val hasAudio = cur.audioFiles.isNotEmpty()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(bg),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = sidePad, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "WHEEL READER · ${dateFmtWheel.format(cur.createdAtEpochMs)}",
+                                    style = LightThemeTokens.typography.detail.copy(
+                                        fontSize = 14.5f.designVerticalPxToSp(),
+                                        color = content.copy(alpha = 0.60f),
+                                    ),
+                                )
+                                Text(
+                                    text = cur.title.ifBlank { "Journal Entry" },
+                                    style = LightThemeTokens.typography.heading.copy(
+                                        fontSize = 24f.designVerticalPxToSp(),
+                                        fontWeight = FontWeight.Medium,
+                                        color = content,
+                                    ),
+                                    maxLines = 1,
+                                )
+                            }
+                            Text(
+                                text = if (cur.starred) "★" else "☆",
+                                style = LightThemeTokens.typography.heading.copy(
+                                    fontSize = 24f.designVerticalPxToSp(),
+                                    color = content,
+                                ),
+                                modifier = Modifier
+                                    .lightClickable { viewModel.toggleStar() }
+                                    .padding(start = 10.dp),
+                            )
+                        }
+                        HorizontalDivider(color = content.copy(alpha = 0.18f), thickness = 1.dp)
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(wheelScrollState)
+                                .padding(horizontal = sidePad, vertical = 16.dp),
+                        ) {
+                            if (hasAudio) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 14.dp)
+                                        .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                        .lightClickable { viewModel.togglePlayAudio(cur.audioFiles.first()) }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                ) {
+                                    LightText(
+                                        text = if (playerIsPlaying) "❚❚ Playing Voice Memo (Click to Pause)" else "▶ Voice Memo Attached (Click to Play)",
+                                        variant = LightTextVariant.Detail,
+                                    )
+                                }
+                            }
+                            LightText(
+                                text = cur.body.ifBlank { "(No written text)" },
+                                variant = LightTextVariant.Paragraph,
+                            )
+                            Spacer(modifier = Modifier.height(28.dp))
+                        }
+                        HorizontalDivider(color = content.copy(alpha = 0.16f), thickness = 1.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = sidePad, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = if (hasAudio) {
+                                    "Turn: Scroll · Click: Play/Pause · 2×: Back"
+                                } else {
+                                    "Turn: Scroll · Click: Star · 2×: Back · 3×: Exit"
+                                },
+                                style = LightThemeTokens.typography.detail.copy(
+                                    fontSize = 14f.designVerticalPxToSp(),
+                                    color = content.copy(alpha = 0.60f),
+                                ),
+                            )
                         }
                     }
                 }

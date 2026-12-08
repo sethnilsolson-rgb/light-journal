@@ -7,6 +7,9 @@ import com.setholson.journal.data.JournalUsbSync
 import com.setholson.journal.ui.COMMON_MEDITATION_PRESETS
 import com.setholson.journal.ui.MAX_CUSTOM_BREATH_CYCLES
 import com.setholson.journal.ui.MAX_CUSTOM_MEDITATION_MINUTES
+import com.setholson.journal.ui.SmoothWheelScrollEngine
+import com.setholson.journal.ui.WheelMultiClickClassifier
+import com.setholson.journal.ui.WheelPressDecision
 import com.setholson.journal.ui.clampCustomBreathCycles
 import com.setholson.journal.ui.clampCustomMeditationMinutes
 import com.thelightphone.toolmanager.ClientLeafNode
@@ -70,5 +73,21 @@ class WellnessAndUsbTest {
         } finally {
             tmp.deleteRecursively()
         }
+    }
+
+    @Test
+    fun journalWheelClassifierAndSmoothScrollWorkDeterministically() {
+        val c = WheelMultiClickClassifier()
+        assertTrue(c.onPress(100L) is WheelPressDecision.ScheduleSingle)
+        assertTrue(c.onPress(250L) is WheelPressDecision.ScheduleDouble)
+        assertEquals(WheelPressDecision.TriggerTripleNow, c.onPress(400L))
+
+        val engine = SmoothWheelScrollEngine()
+        var now = 1000L
+        repeat(12) { i ->
+            engine.onPulse(1, now, engine.currentPx, 10_000f, 32f, isGliding = i > 0, accelerationEnabled = true)
+            now += 55L
+        }
+        assertTrue(engine.targetPx > 800f, "Expected Spin-to-Fly acceleration, got ${engine.targetPx}")
     }
 }

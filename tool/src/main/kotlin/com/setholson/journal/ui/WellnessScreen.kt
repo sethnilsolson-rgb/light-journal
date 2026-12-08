@@ -1,6 +1,7 @@
 package com.setholson.journal.ui
 
 import android.Manifest
+import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -15,8 +16,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -283,6 +289,26 @@ class WellnessViewModel(
         )
     }
 
+    fun startWheelRoutine(pattern: BreathingPattern?, cycles: Int, minutes: Int) {
+        val nextSettings = _settings.value.copy(
+            customBreathPattern = pattern?.name ?: "NONE",
+            customBreathCycles = if (pattern != null) clampCustomBreathCycles(cycles) else _settings.value.customBreathCycles,
+            customMeditationMinutes = clampCustomMeditationMinutes(minutes),
+        )
+        _settings.value = nextSettings
+        MeditationTimerController.updateSettings(nextSettings)
+        viewModelScope.launch { repository.saveSettings(nextSettings) }
+        MeditationTimerController.startCustomSession(
+            sealedActivity = sealedActivity,
+            lightContext = lightContext,
+            repository = repository,
+            settings = nextSettings,
+            breathPattern = pattern,
+            breathCycles = if (pattern != null) clampCustomBreathCycles(cycles) else 0,
+            meditationMinutes = clampCustomMeditationMinutes(minutes),
+        )
+    }
+
     fun resetMeditation() {
         runCatching { sealedActivity.vibrator.click() }
         MeditationTimerController.reset()
@@ -405,9 +431,25 @@ class WellnessScreen(
 ) : LightScreen<Unit, WellnessViewModel>(sealedActivity) {
 
     private val repository = JournalRepository.open(lightContext)
+    private val wheelBridge = WheelHardwareBridge()
 
     override val viewModelClass: Class<WellnessViewModel>
         get() = WellnessViewModel::class.java
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyDown(keyCode, event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyMultiple(keyCode, repeatCount)) return true
+        return super.onKeyMultiple(keyCode, repeatCount, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyUp(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override fun createViewModel() = WellnessViewModel(repository, lightContext, sealedActivity).also {
         if (initialTab != WellnessTab.MEDITATE) {
@@ -427,6 +469,133 @@ class WellnessScreen(
         val settings by viewModel.settings.collectAsState()
         val notificationsGranted by viewModel.notificationsGranted.collectAsState()
         val notifPermissionLauncher = rememberPermissionRequestLauncher(Manifest.permission.POST_NOTIFICATIONS)
+
+        var wheelModeActive by remember { mutableStateOf(false) }
+        var wheelStep by remember { mutableStateOf("PATTERN") } // PATTERN, CYCLES, MINUTES, ACTIVE
+        var wheelSelectedIdx by remember { mutableIntStateOf(0) }
+        var wheelPattern by remember { mutableStateOf<BreathingPattern?>(BreathingPattern.BOX) }
+        var wheelCycles by remember { mutableIntStateOf(settings.customBreathCycles.coerceIn(1, 30)) }
+        var wheelMinutes by remember { mutableIntStateOf(settings.customMeditationMinutes.coerceIn(0, 60)) }
+
+        LaunchedEffect(wheelModeActive) {
+            wheelBridge.captureTurns = wheelModeActive
+        }
+
+        val patternItems = remember(timerRunning, remainingSec, activePhaseLabel) {
+            buildList {
+                if (timerRunning) {
+                    add(
+                        WheelDialItem(
+                            id = "resume",
+                            title = "Active Session",
+                            subtitle = activePhaseLabel.ifBlank { "In progress" },
+                            trailing = String.format(Locale.US, "%d:%02d", remainingSec / 60, remainingSec % 60),
+                        )
+                    )
+                }
+                BreathingPattern.entries.forEach { pat ->
+                    add(
+                        WheelDialItem(
+                            id = "pat_${pat.name}",
+                            title = pat.label,
+                            subtitle = "${pat.subtitle} · ${pat.cycleDurationSec()}s/cycle",
+                            trailing = "›",
+                        )
+                    )
+                }
+                add(WheelDialItem("pat_NONE", "Stillness Only", subtitle = "Quiet timer without guided breath", trailing = "›"))
+                COMMON_MEDITATION_PRESETS.forEach { preset ->
+                    add(WheelDialItem("preset_${preset.id}", preset.title, subtitle = preset.subtitle, trailing = "Start"))
+                }
+            }
+        }
+
+        fun activatePatternItem(item: WheelDialItem) {
+            when {
+                item.id == "resume" -> wheelStep = "ACTIVE"
+                item.id == "pat_NONE" -> {
+                    wheelPattern = null
+                    wheelMinutes = settings.customMeditationMinutes.coerceIn(1, 60)
+                    wheelStep = "MINUTES"
+                }
+                item.id.startsWith("pat_") -> {
+                    wheelPattern = BreathingPattern.fromIdOrNull(item.id.removePrefix("pat_")) ?: BreathingPattern.BOX
+                    wheelCycles = settings.customBreathCycles.coerceIn(1, 30)
+                    wheelStep = "CYCLES"
+                }
+                item.id.startsWith("preset_") -> {
+                    val preset = COMMON_MEDITATION_PRESETS.firstOrNull { "preset_${it.id}" == item.id } ?: return
+                    viewModel.startQuickPreset(preset)
+                    wheelStep = "ACTIVE"
+                }
+            }
+        }
+
+        fun wheelGoBack() {
+            when (wheelStep) {
+                "ACTIVE" -> {
+                    viewModel.resetMeditation()
+                    wheelStep = "PATTERN"
+                    wheelSelectedIdx = 0
+                }
+                "MINUTES" -> wheelStep = if (wheelPattern != null) "CYCLES" else "PATTERN"
+                "CYCLES" -> wheelStep = "PATTERN"
+                else -> wheelModeActive = false
+            }
+        }
+
+        WheelGestureEffect(
+            bridge = wheelBridge,
+            onTurnUp = {
+                if (!wheelModeActive) return@WheelGestureEffect
+                when (wheelStep) {
+                    "CYCLES" -> wheelCycles = (wheelCycles - 1).coerceAtLeast(1)
+                    "MINUTES" -> wheelMinutes = (wheelMinutes - 1).coerceAtLeast(if (wheelPattern == null) 1 else 0)
+                    "PATTERN" -> if (patternItems.isNotEmpty()) wheelSelectedIdx = (wheelSelectedIdx - 1).coerceAtLeast(0)
+                }
+            },
+            onTurnDown = {
+                if (!wheelModeActive) return@WheelGestureEffect
+                when (wheelStep) {
+                    "CYCLES" -> wheelCycles = (wheelCycles + 1).coerceAtMost(30)
+                    "MINUTES" -> wheelMinutes = (wheelMinutes + 1).coerceAtMost(60)
+                    "PATTERN" -> if (patternItems.isNotEmpty()) wheelSelectedIdx = (wheelSelectedIdx + 1).coerceAtMost(patternItems.lastIndex)
+                }
+            },
+            onSingleClick = {
+                if (!wheelModeActive) return@WheelGestureEffect
+                when (wheelStep) {
+                    "CYCLES" -> {
+                        wheelMinutes = settings.customMeditationMinutes.coerceIn(0, 60)
+                        wheelStep = "MINUTES"
+                    }
+                    "MINUTES" -> {
+                        viewModel.startWheelRoutine(wheelPattern, wheelCycles, wheelMinutes)
+                        wheelStep = "ACTIVE"
+                    }
+                    "ACTIVE" -> {
+                        if (timerCompleted) {
+                            wheelStep = "PATTERN"
+                            wheelSelectedIdx = 0
+                        } else {
+                            viewModel.startOrPauseRoutine()
+                        }
+                    }
+                    else -> patternItems.getOrNull(wheelSelectedIdx.coerceIn(0, (patternItems.size - 1).coerceAtLeast(0)))
+                        ?.let { activatePatternItem(it) }
+                }
+            },
+            onDoubleClick = { if (wheelModeActive) wheelGoBack() },
+            onTripleClick = {
+                if (wheelModeActive) {
+                    wheelModeActive = false
+                } else {
+                    wheelStep = if (timerRunning) "ACTIVE" else "PATTERN"
+                    wheelSelectedIdx = 0
+                    wheelModeActive = true
+                }
+            },
+        )
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -966,6 +1135,87 @@ class WellnessScreen(
                                     modifier = Modifier.weight(1f),
                                 )
                             }
+                        }
+                    }
+                }
+
+                if (wheelModeActive) {
+                    when (wheelStep) {
+                        "CYCLES" -> {
+                            val pat = wheelPattern ?: BreathingPattern.BOX
+                            val totalSec = pat.cycleDurationSec() * wheelCycles
+                            val durStr = if (totalSec >= 60) "${totalSec / 60}m ${totalSec % 60}s total" else "${totalSec}s total"
+                            WheelValueDial(
+                                title = pat.label,
+                                stepHint = "MEDITATION · STEP 2 OF 3 · CYCLES",
+                                valueText = "$wheelCycles ${if (wheelCycles == 1) "Cycle" else "Cycles"}",
+                                subtitle = durStr,
+                                prevLabel = if (wheelCycles > 1) "${wheelCycles - 1} cycles" else null,
+                                nextLabel = if (wheelCycles < 30) "${wheelCycles + 1} cycles" else null,
+                                onConfirm = {
+                                    wheelMinutes = settings.customMeditationMinutes.coerceIn(0, 60)
+                                    wheelStep = "MINUTES"
+                                },
+                                onBack = { wheelGoBack() },
+                                onExit = { wheelModeActive = false },
+                            )
+                        }
+                        "MINUTES" -> {
+                            val minMins = if (wheelPattern == null) 1 else 0
+                            WheelValueDial(
+                                title = "Stillness Timer",
+                                stepHint = if (wheelPattern != null) "MEDITATION · STEP 3 OF 3 · STILLNESS" else "MEDITATION · DURATION",
+                                valueText = if (wheelMinutes == 0) "Breath Only" else "$wheelMinutes min",
+                                subtitle = if (wheelPattern != null) "$wheelCycles cycles of ${wheelPattern!!.shortLabel}" else "Quiet stillness",
+                                prevLabel = if (wheelMinutes > minMins) {
+                                    if (wheelMinutes - 1 == 0) "Breath Only" else "${wheelMinutes - 1} min"
+                                } else {
+                                    null
+                                },
+                                nextLabel = if (wheelMinutes < 60) "${wheelMinutes + 1} min" else null,
+                                onConfirm = {
+                                    viewModel.startWheelRoutine(wheelPattern, wheelCycles, wheelMinutes)
+                                    wheelStep = "ACTIVE"
+                                },
+                                onBack = { wheelGoBack() },
+                                onExit = { wheelModeActive = false },
+                            )
+                        }
+                        "ACTIVE" -> {
+                            val phaseText = when {
+                                timerCompleted -> "Complete"
+                                activePhaseLabel.isNotBlank() -> activePhaseLabel
+                                timerRunning -> "Stillness"
+                                else -> "Paused"
+                            }
+                            WheelMeditationActiveOverlay(
+                                phaseText = phaseText,
+                                timeText = String.format(Locale.US, "%d:%02d", remainingSec / 60, remainingSec % 60),
+                                isRunning = timerRunning,
+                                isCompleted = timerCompleted,
+                                onTogglePause = {
+                                    if (timerCompleted) {
+                                        wheelStep = "PATTERN"
+                                        wheelSelectedIdx = 0
+                                    } else {
+                                        viewModel.startOrPauseRoutine()
+                                    }
+                                },
+                                onStopBack = { wheelGoBack() },
+                                onExit = { wheelModeActive = false },
+                            )
+                        }
+                        else -> {
+                            WheelModeScaffold(
+                                title = "Meditation",
+                                stepHint = "MEDITATION · STEP 1 OF 3 · PATTERN",
+                                items = patternItems,
+                                selectedIndex = wheelSelectedIdx,
+                                onSelectIndex = { wheelSelectedIdx = it },
+                                onActivate = { activatePatternItem(it) },
+                                onBack = { wheelGoBack() },
+                                onExit = { wheelModeActive = false },
+                            )
                         }
                     }
                 }

@@ -1,5 +1,6 @@
 package com.setholson.journal.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -15,16 +16,25 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalEntryPoint
 import com.setholson.journal.data.JournalGitHubSync
+import com.setholson.journal.data.JournalPrompts
 import com.setholson.journal.data.JournalReminderScheduler
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.JournalUsbSync
@@ -170,6 +180,8 @@ class HomeViewModel(
 
     val meditationRunning: StateFlow<Boolean> = MeditationTimerController.isRunning
     val meditationRemainingSec: StateFlow<Int> = MeditationTimerController.remainingSeconds
+    val meditationPhaseLabel: StateFlow<String> = MeditationTimerController.activePhaseLabel
+    val meditationCompleted: StateFlow<Boolean> = MeditationTimerController.isCompleted
     val pendingTranscriptions: StateFlow<List<PendingTranscription>> = PhotoTranscriptionQueue.items
     val transcribingQueueActive: StateFlow<Boolean> = PhotoTranscriptionQueue.isProcessing
 
@@ -244,6 +256,45 @@ class HomeViewModel(
             repository.saveSettings(cleared)
         }
     }
+
+    fun startWheelMeditationSession(
+        sealedActivity: SealedLightActivity,
+        pattern: BreathingPattern?,
+        cycles: Int,
+        minutes: Int,
+    ) {
+        val nextSettings = _settings.value.copy(
+            customBreathPattern = pattern?.name ?: "NONE",
+            customBreathCycles = if (pattern != null) cycles.coerceIn(1, 30) else _settings.value.customBreathCycles,
+            customMeditationMinutes = minutes.coerceIn(0, 180),
+        )
+        _settings.value = nextSettings
+        MeditationTimerController.attachContext(sealedActivity, lightContext, repository)
+        MeditationTimerController.updateSettings(nextSettings)
+        viewModelScope.launch { repository.saveSettings(nextSettings) }
+        MeditationTimerController.startCustomSession(
+            sealedActivity = sealedActivity,
+            lightContext = lightContext,
+            repository = repository,
+            settings = nextSettings,
+            breathPattern = pattern,
+            breathCycles = if (pattern != null) cycles.coerceIn(1, 30) else 0,
+            meditationMinutes = minutes.coerceIn(0, 180),
+        )
+    }
+
+    fun toggleWheelMeditationPause(sealedActivity: SealedLightActivity) {
+        MeditationTimerController.startOrPause(
+            sealedActivity = sealedActivity,
+            lightContext = lightContext,
+            repository = repository,
+            settings = _settings.value,
+        )
+    }
+
+    fun stopWheelMeditation() {
+        MeditationTimerController.reset()
+    }
 }
 
 @InitialScreen
@@ -254,9 +305,25 @@ class HomeScreen(
     private val repository = JournalRepository.open(lightContext)
 
     private val isForegroundFlow = MutableStateFlow(true)
+    private val wheelBridge = WheelHardwareBridge()
 
     override val viewModelClass: Class<HomeViewModel>
         get() = HomeViewModel::class.java
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyDown(keyCode, event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyMultiple(keyCode, repeatCount)) return true
+        return super.onKeyMultiple(keyCode, repeatCount, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (wheelBridge.onKeyUp(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
 
     override fun willShow() {
         super.willShow()
@@ -287,6 +354,8 @@ class HomeScreen(
         val settings by viewModel.settings.collectAsState()
         val medRunning by viewModel.meditationRunning.collectAsState()
         val medRemainingSec by viewModel.meditationRemainingSec.collectAsState()
+        val medPhaseLabel by viewModel.meditationPhaseLabel.collectAsState()
+        val medCompleted by viewModel.meditationCompleted.collectAsState()
         val pendingTranscriptions by viewModel.pendingTranscriptions.collectAsState()
         val transcribingQueueActive by viewModel.transcribingQueueActive.collectAsState()
 
@@ -300,6 +369,266 @@ class HomeScreen(
 
         val homeSlots = buildHomeEntrySlots(allEntries = entries, onThisDay = onThisDay)
 
+        // Triple-click Wheel Mode with stepped Meditation Wizard (Pattern -> Cycles -> Minutes -> Active Session)
+        var wheelModeActive by remember { mutableStateOf(false) }
+        var wheelStep by remember { mutableStateOf("HOME") } // HOME, MED_PATTERN, MED_CYCLES, MED_MINUTES, MED_ACTIVE, ENTRIES, STARRED, PROMPTS
+        var wheelSelectedIdx by remember { mutableIntStateOf(0) }
+        var wheelMedPattern by remember { mutableStateOf<BreathingPattern?>(BreathingPattern.BOX) }
+        var wheelMedCycles by remember { mutableIntStateOf(settings.customBreathCycles.coerceIn(1, 30)) }
+        var wheelMedMinutes by remember { mutableIntStateOf(settings.customMeditationMinutes.coerceIn(0, 60)) }
+
+        LaunchedEffect(wheelModeActive) {
+            wheelBridge.captureTurns = wheelModeActive
+        }
+
+        val starredEntries = remember(entries) { entries.filter { it.starred } }
+        val shortDateFmtWheel = remember { SimpleDateFormat("MMM d, yyyy", Locale.US) }
+
+        val wheelItems: List<WheelDialItem> = when (wheelStep) {
+            "MED_PATTERN" -> buildList {
+                if (medRunning) {
+                    val m = medRemainingSec / 60
+                    val s = medRemainingSec % 60
+                    add(
+                        WheelDialItem(
+                            id = "med_resume",
+                            title = "Active Session",
+                            subtitle = medPhaseLabel.ifBlank { "In progress" },
+                            trailing = String.format(Locale.US, "%d:%02d", m, s),
+                        )
+                    )
+                }
+                BreathingPattern.entries.forEach { pat ->
+                    add(
+                        WheelDialItem(
+                            id = "pat_${pat.name}",
+                            title = pat.label,
+                            subtitle = "${pat.subtitle} · ${pat.cycleDurationSec()}s/cycle",
+                            trailing = "›",
+                        )
+                    )
+                }
+                add(
+                    WheelDialItem(
+                        id = "pat_NONE",
+                        title = "Stillness Only",
+                        subtitle = "Quiet timer without guided breath",
+                        trailing = "›",
+                    )
+                )
+            }
+            "ENTRIES" -> entries.take(60).map { e ->
+                WheelDialItem(
+                    id = "entry_${e.id}",
+                    title = e.title.ifBlank { e.body.lineSequence().firstOrNull()?.take(36) ?: "Journal Entry" },
+                    subtitle = shortDateFmtWheel.format(e.createdAtEpochMs),
+                    trailing = if (e.starred) "★" else null,
+                )
+            }
+            "STARRED" -> starredEntries.map { e ->
+                WheelDialItem(
+                    id = "entry_${e.id}",
+                    title = e.title.ifBlank { e.body.lineSequence().firstOrNull()?.take(36) ?: "Journal Entry" },
+                    subtitle = shortDateFmtWheel.format(e.createdAtEpochMs),
+                    trailing = "★",
+                )
+            }
+            "PROMPTS" -> JournalPrompts.ALL.mapIndexed { idx, p ->
+                WheelDialItem(
+                    id = "prompt_$idx",
+                    title = p.category,
+                    subtitle = p.text,
+                    trailing = "›",
+                )
+            }
+            else -> buildList {
+                add(
+                    WheelDialItem(
+                        id = "meditate",
+                        title = if (medRunning) "Meditation (Active)" else "Meditation",
+                        subtitle = if (medRunning) {
+                            String.format(Locale.US, "%d:%02d left · %s", medRemainingSec / 60, medRemainingSec % 60, medPhaseLabel)
+                        } else {
+                            "Pick breathing, cycles & timer"
+                        },
+                        trailing = "›",
+                    )
+                )
+                add(WheelDialItem("voice", "Voice Entry", subtitle = "Start recording immediately", trailing = "●"))
+                add(WheelDialItem("write", "Write Entry", subtitle = "Open blank journal entry", trailing = "›"))
+                add(WheelDialItem("prompts", "Daily Prompts", subtitle = "${JournalPrompts.ALL.size} reflection prompts", trailing = "›"))
+                add(WheelDialItem("entries", "Browse Entries", subtitle = "${entries.size} total entries", trailing = "›"))
+                if (starredEntries.isNotEmpty()) {
+                    add(WheelDialItem("starred", "Starred Entries", subtitle = "${starredEntries.size} favorites", trailing = "★"))
+                }
+                add(WheelDialItem("import", "Import & Backup", subtitle = "Photos, Wi-Fi & GitHub sync", trailing = "›"))
+                add(WheelDialItem("settings", "Settings", subtitle = "Reminders, weather & sync", trailing = "›"))
+            }
+        }
+
+        fun activateWheelItem(item: WheelDialItem) {
+            when (wheelStep) {
+                "HOME" -> when (item.id) {
+                    "meditate" -> {
+                        wheelStep = if (medRunning) "MED_ACTIVE" else "MED_PATTERN"
+                        wheelSelectedIdx = 0
+                    }
+                    "voice" -> {
+                        wheelModeActive = false
+                        navigateTo(screenFactory = { act ->
+                            EntryEditorScreen(act, entryId = null, initialPrompt = null, startWithVoiceRecorder = true)
+                        })
+                    }
+                    "write" -> {
+                        wheelModeActive = false
+                        navigateTo(screenFactory = { act ->
+                            EntryEditorScreen(act, entryId = null, initialPrompt = null)
+                        })
+                    }
+                    "prompts" -> {
+                        wheelStep = "PROMPTS"
+                        wheelSelectedIdx = 0
+                    }
+                    "entries" -> {
+                        wheelStep = "ENTRIES"
+                        wheelSelectedIdx = 0
+                    }
+                    "starred" -> {
+                        wheelStep = "STARRED"
+                        wheelSelectedIdx = 0
+                    }
+                    "import" -> {
+                        wheelModeActive = false
+                        navigateTo(screenFactory = { act -> ImportExportScreen(act) })
+                    }
+                    "settings" -> {
+                        wheelModeActive = false
+                        navigateTo(screenFactory = { act -> SettingsScreen(act) })
+                    }
+                }
+                "MED_PATTERN" -> {
+                    if (item.id == "med_resume") {
+                        wheelStep = "MED_ACTIVE"
+                    } else if (item.id == "pat_NONE") {
+                        wheelMedPattern = null
+                        wheelMedMinutes = wheelMedMinutes.coerceAtLeast(1)
+                        wheelStep = "MED_MINUTES"
+                    } else {
+                        val pat = BreathingPattern.fromIdOrNull(item.id.removePrefix("pat_")) ?: BreathingPattern.BOX
+                        wheelMedPattern = pat
+                        wheelMedCycles = settings.customBreathCycles.coerceIn(1, 30)
+                        wheelStep = "MED_CYCLES"
+                    }
+                }
+                "ENTRIES", "STARRED" -> {
+                    val id = item.id.removePrefix("entry_").toLongOrNull() ?: return
+                    wheelModeActive = false
+                    navigateTo(screenFactory = { act -> EntryDetailScreen(act, entryId = id) })
+                }
+                "PROMPTS" -> {
+                    val idx = item.id.removePrefix("prompt_").toIntOrNull() ?: return
+                    val prompt = JournalPrompts.ALL.getOrNull(idx) ?: return
+                    wheelModeActive = false
+                    navigateTo(screenFactory = { act ->
+                        EntryEditorScreen(act, entryId = null, initialPrompt = prompt.text)
+                    })
+                }
+            }
+        }
+
+        fun wheelGoBack() {
+            when (wheelStep) {
+                "MED_ACTIVE" -> {
+                    viewModel.stopWheelMeditation()
+                    wheelStep = "MED_PATTERN"
+                    wheelSelectedIdx = 0
+                }
+                "MED_MINUTES" -> {
+                    wheelStep = if (wheelMedPattern != null) "MED_CYCLES" else "MED_PATTERN"
+                }
+                "MED_CYCLES" -> {
+                    wheelStep = "MED_PATTERN"
+                    wheelSelectedIdx = 0
+                }
+                "MED_PATTERN", "ENTRIES", "STARRED", "PROMPTS" -> {
+                    wheelStep = "HOME"
+                    wheelSelectedIdx = 0
+                }
+                else -> wheelModeActive = false
+            }
+        }
+
+        WheelGestureEffect(
+            bridge = wheelBridge,
+            onTurnUp = {
+                if (!wheelModeActive) return@WheelGestureEffect
+                when (wheelStep) {
+                    "MED_CYCLES" -> wheelMedCycles = (wheelMedCycles - 1).coerceAtLeast(1)
+                    "MED_MINUTES" -> {
+                        val minMins = if (wheelMedPattern == null) 1 else 0
+                        wheelMedMinutes = (wheelMedMinutes - 1).coerceAtLeast(minMins)
+                    }
+                    "MED_ACTIVE" -> Unit
+                    else -> if (wheelItems.isNotEmpty()) {
+                        wheelSelectedIdx = (wheelSelectedIdx - 1).coerceAtLeast(0)
+                    }
+                }
+            },
+            onTurnDown = {
+                if (!wheelModeActive) return@WheelGestureEffect
+                when (wheelStep) {
+                    "MED_CYCLES" -> wheelMedCycles = (wheelMedCycles + 1).coerceAtMost(30)
+                    "MED_MINUTES" -> wheelMedMinutes = (wheelMedMinutes + 1).coerceAtMost(60)
+                    "MED_ACTIVE" -> Unit
+                    else -> if (wheelItems.isNotEmpty()) {
+                        wheelSelectedIdx = (wheelSelectedIdx + 1).coerceAtMost(wheelItems.lastIndex)
+                    }
+                }
+            },
+            onSingleClick = {
+                if (!wheelModeActive) return@WheelGestureEffect
+                when (wheelStep) {
+                    "MED_CYCLES" -> {
+                        wheelMedMinutes = settings.customMeditationMinutes.coerceIn(0, 60)
+                        wheelStep = "MED_MINUTES"
+                    }
+                    "MED_MINUTES" -> {
+                        viewModel.startWheelMeditationSession(
+                            sealedActivity = sealedActivity,
+                            pattern = wheelMedPattern,
+                            cycles = wheelMedCycles,
+                            minutes = wheelMedMinutes,
+                        )
+                        wheelStep = "MED_ACTIVE"
+                    }
+                    "MED_ACTIVE" -> {
+                        if (medCompleted) {
+                            wheelStep = "MED_PATTERN"
+                            wheelSelectedIdx = 0
+                        } else {
+                            viewModel.toggleWheelMeditationPause(sealedActivity)
+                        }
+                    }
+                    else -> {
+                        wheelItems.getOrNull(wheelSelectedIdx.coerceIn(0, (wheelItems.size - 1).coerceAtLeast(0)))
+                            ?.let { activateWheelItem(it) }
+                    }
+                }
+            },
+            onDoubleClick = {
+                if (wheelModeActive) wheelGoBack()
+            },
+            onTripleClick = {
+                if (wheelModeActive) {
+                    wheelModeActive = false
+                } else {
+                    wheelStep = "HOME"
+                    wheelSelectedIdx = 0
+                    wheelModeActive = true
+                }
+            },
+        )
+
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
             val bg = LightThemeTokens.colors.background
@@ -308,7 +637,12 @@ class HomeScreen(
             val shortDateFmt = SimpleDateFormat("EEE, MMM d", Locale.US)
             val prevYearDateFmt = SimpleDateFormat("MMM d, yyyy", Locale.US)
 
-            // Strictly non-scrolling 7-row Home — header stays fixed height even when a reminder fires
+            // Strictly non-scrolling 7-row Home — wrapped in Box so 3x-click Wheel Mode overlays cleanly
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(bg),
+            ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -557,6 +891,255 @@ class HomeScreen(
                     }
                 }
             }
+
+            if (wheelModeActive) {
+                when (wheelStep) {
+                    "MED_CYCLES" -> {
+                        val pat = wheelMedPattern ?: BreathingPattern.BOX
+                        val totalSec = pat.cycleDurationSec() * wheelMedCycles
+                        val m = totalSec / 60
+                        val s = totalSec % 60
+                        val durStr = if (m > 0) "${m}m ${s}s total" else "${s}s total"
+                        WheelValueDial(
+                            title = pat.label,
+                            stepHint = "MEDITATION · STEP 2 OF 3 · CYCLES",
+                            valueText = "$wheelMedCycles ${if (wheelMedCycles == 1) "Cycle" else "Cycles"}",
+                            subtitle = durStr,
+                            prevLabel = if (wheelMedCycles > 1) "${wheelMedCycles - 1} cycles" else null,
+                            nextLabel = if (wheelMedCycles < 30) "${wheelMedCycles + 1} cycles" else null,
+                            onConfirm = {
+                                wheelMedMinutes = settings.customMeditationMinutes.coerceIn(0, 60)
+                                wheelStep = "MED_MINUTES"
+                            },
+                            onBack = { wheelGoBack() },
+                            onExit = { wheelModeActive = false },
+                        )
+                    }
+                    "MED_MINUTES" -> {
+                        val minMins = if (wheelMedPattern == null) 1 else 0
+                        val label = if (wheelMedMinutes == 0) "Breath Only" else "$wheelMedMinutes min"
+                        val sub = if (wheelMedPattern != null && wheelMedMinutes > 0) {
+                            "After $wheelMedCycles cycles of ${wheelMedPattern!!.shortLabel}"
+                        } else if (wheelMedPattern != null) {
+                            "$wheelMedCycles cycles of ${wheelMedPattern!!.shortLabel} · Click to begin"
+                        } else {
+                            "Quiet stillness · Click to begin"
+                        }
+                        WheelValueDial(
+                            title = "Stillness Timer",
+                            stepHint = if (wheelMedPattern != null) "MEDITATION · STEP 3 OF 3 · STILLNESS" else "MEDITATION · DURATION",
+                            valueText = label,
+                            subtitle = sub,
+                            prevLabel = if (wheelMedMinutes > minMins) {
+                                if (wheelMedMinutes - 1 == 0) "Breath Only" else "${wheelMedMinutes - 1} min"
+                            } else {
+                                null
+                            },
+                            nextLabel = if (wheelMedMinutes < 60) "${wheelMedMinutes + 1} min" else null,
+                            onConfirm = {
+                                viewModel.startWheelMeditationSession(
+                                    sealedActivity = sealedActivity,
+                                    pattern = wheelMedPattern,
+                                    cycles = wheelMedCycles,
+                                    minutes = wheelMedMinutes,
+                                )
+                                wheelStep = "MED_ACTIVE"
+                            },
+                            onBack = { wheelGoBack() },
+                            onExit = { wheelModeActive = false },
+                        )
+                    }
+                    "MED_ACTIVE" -> {
+                        val m = medRemainingSec / 60
+                        val s = medRemainingSec % 60
+                        val timeText = String.format(Locale.US, "%d:%02d", m, s)
+                        val phaseText = when {
+                            medCompleted -> "Complete"
+                            medPhaseLabel.isNotBlank() -> medPhaseLabel
+                            medRunning -> "Stillness"
+                            else -> "Paused"
+                        }
+                        WheelMeditationActiveOverlay(
+                            phaseText = phaseText,
+                            timeText = timeText,
+                            isRunning = medRunning,
+                            isCompleted = medCompleted,
+                            onTogglePause = {
+                                if (medCompleted) {
+                                    wheelStep = "MED_PATTERN"
+                                    wheelSelectedIdx = 0
+                                } else {
+                                    viewModel.toggleWheelMeditationPause(sealedActivity)
+                                }
+                            },
+                            onStopBack = { wheelGoBack() },
+                            onExit = { wheelModeActive = false },
+                        )
+                    }
+                    else -> {
+                        val headerTitle = when (wheelStep) {
+                            "MED_PATTERN" -> "Breathing"
+                            "ENTRIES" -> "Entries"
+                            "STARRED" -> "Starred"
+                            "PROMPTS" -> "Prompts"
+                            else -> "Journal"
+                        }
+                        val stepHint = when (wheelStep) {
+                            "MED_PATTERN" -> "MEDITATION · STEP 1 OF 3 · PATTERN"
+                            "ENTRIES" -> "WHEEL MODE · PICK AN ENTRY"
+                            "STARRED" -> "WHEEL MODE · STARRED ENTRIES"
+                            "PROMPTS" -> "WHEEL MODE · PICK A PROMPT"
+                            else -> "WHEEL MODE · 3× TO EXIT"
+                        }
+                        WheelModeScaffold(
+                            title = headerTitle,
+                            stepHint = stepHint,
+                            items = wheelItems,
+                            selectedIndex = wheelSelectedIdx,
+                            onSelectIndex = { wheelSelectedIdx = it },
+                            onActivate = { activateWheelItem(it) },
+                            onBack = { wheelGoBack() },
+                            onExit = { wheelModeActive = false },
+                        )
+                    }
+                }
+            }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun WheelMeditationActiveOverlay(
+    phaseText: String,
+    timeText: String,
+    isRunning: Boolean,
+    isCompleted: Boolean,
+    onTogglePause: () -> Unit,
+    onStopBack: () -> Unit,
+    onExit: () -> Unit,
+) {
+    val colors = LightThemeTokens.colors
+    val typography = LightThemeTokens.typography
+    val pad = 1.25f.gridUnitsAsDp()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = pad, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "MEDITATION · WHEEL MODE",
+                style = typography.detail.copy(
+                    fontSize = 14.5f.designVerticalPxToSp(),
+                    color = colors.content.copy(alpha = 0.60f),
+                ),
+            )
+            Box(
+                modifier = Modifier
+                    .border(1.dp, colors.content.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                    .lightClickable(onClick = onExit)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = "Exit",
+                    style = typography.detail.copy(
+                        fontSize = 16f.designVerticalPxToSp(),
+                        color = colors.content,
+                    ),
+                )
+            }
+        }
+
+        HorizontalDivider(color = colors.content.copy(alpha = 0.18f), thickness = 1.dp)
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = pad)
+                .lightClickable(onClick = onTogglePause),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = phaseText.uppercase(Locale.US),
+                style = typography.detail.copy(
+                    fontSize = 20f.designVerticalPxToSp(),
+                    fontWeight = FontWeight.Medium,
+                    color = colors.content.copy(alpha = 0.72f),
+                ),
+                textAlign = TextAlign.Center,
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(
+                text = timeText,
+                style = typography.heading.copy(
+                    fontSize = 56f.designVerticalPxToSp(),
+                    lineHeight = 62f.designVerticalPxToSp(),
+                    fontWeight = FontWeight.Light,
+                    color = colors.content,
+                ),
+                textAlign = TextAlign.Center,
+            )
+            Spacer(modifier = Modifier.height(20.dp))
+            Box(
+                modifier = Modifier
+                    .background(
+                        if (isRunning) colors.background else colors.content,
+                        RoundedCornerShape(10.dp),
+                    )
+                    .border(1.5.dp, colors.content, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 24.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = when {
+                        isCompleted -> "Done"
+                        isRunning -> "Pause"
+                        else -> "Resume"
+                    },
+                    style = typography.detail.copy(
+                        fontSize = 19f.designVerticalPxToSp(),
+                        fontWeight = FontWeight.Medium,
+                        color = if (isRunning) colors.content else colors.background,
+                    ),
+                )
+            }
+        }
+
+        HorizontalDivider(color = colors.content.copy(alpha = 0.16f), thickness = 1.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = pad, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Click: Pause/Resume · 2×: Stop · 3×: Exit",
+                style = typography.detail.copy(
+                    fontSize = 14.5f.designVerticalPxToSp(),
+                    color = colors.content.copy(alpha = 0.60f),
+                ),
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "Stop",
+                style = typography.detail.copy(
+                    fontSize = 15.5f.designVerticalPxToSp(),
+                    color = colors.content.copy(alpha = 0.78f),
+                ),
+                modifier = Modifier
+                    .padding(start = 10.dp)
+                    .lightClickable(onClick = onStopBack),
+            )
         }
     }
 }
