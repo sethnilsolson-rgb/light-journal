@@ -1,5 +1,6 @@
 package com.setholson.journal.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -110,6 +111,15 @@ class JournalSearchScreen(
         ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
         return JournalSearchViewModel(repository)
     }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        if (isWheelButtonKey(keyCode)) true else super.onKeyDown(keyCode, event)
+
+    override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean =
+        if (isWheelButtonKey(keyCode)) true else super.onKeyMultiple(keyCode, repeatCount, event)
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        if (isWheelButtonKey(keyCode)) true else super.onKeyUp(keyCode, event)
 
     @Composable
     override fun Content() {

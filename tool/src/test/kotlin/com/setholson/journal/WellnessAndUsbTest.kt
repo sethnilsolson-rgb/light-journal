@@ -79,8 +79,7 @@ class WellnessAndUsbTest {
     fun journalWheelClassifierAndSmoothScrollWorkDeterministically() {
         val c = WheelMultiClickClassifier()
         assertTrue(c.onPress(100L) is WheelPressDecision.ScheduleSingle)
-        assertTrue(c.onPress(250L) is WheelPressDecision.ScheduleDouble)
-        assertEquals(WheelPressDecision.TriggerTripleNow, c.onPress(400L))
+        assertEquals(WheelPressDecision.TriggerDoubleNow, c.onPress(280L))
 
         val engine = SmoothWheelScrollEngine()
         var now = 1000L

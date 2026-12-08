@@ -370,7 +370,7 @@ class HomeScreen(
         val homeSlots = buildHomeEntrySlots(allEntries = entries, onThisDay = onThisDay)
 
         // Triple-click Wheel Mode with stepped Meditation Wizard (Pattern -> Cycles -> Minutes -> Active Session)
-        var wheelModeActive by remember { mutableStateOf(false) }
+        val wheelModeActive by WheelModeSession.active.collectAsState()
         var wheelStep by remember { mutableStateOf("HOME") } // HOME, MED_PATTERN, MED_CYCLES, MED_MINUTES, MED_ACTIVE, ENTRIES, STARRED, PROMPTS
         var wheelSelectedIdx by remember { mutableIntStateOf(0) }
         var wheelMedPattern by remember { mutableStateOf<BreathingPattern?>(BreathingPattern.BOX) }
@@ -474,13 +474,11 @@ class HomeScreen(
                         wheelSelectedIdx = 0
                     }
                     "voice" -> {
-                        wheelModeActive = false
                         navigateTo(screenFactory = { act ->
                             EntryEditorScreen(act, entryId = null, initialPrompt = null, startWithVoiceRecorder = true)
                         })
                     }
                     "write" -> {
-                        wheelModeActive = false
                         navigateTo(screenFactory = { act ->
                             EntryEditorScreen(act, entryId = null, initialPrompt = null)
                         })
@@ -498,11 +496,9 @@ class HomeScreen(
                         wheelSelectedIdx = 0
                     }
                     "import" -> {
-                        wheelModeActive = false
                         navigateTo(screenFactory = { act -> ImportExportScreen(act) })
                     }
                     "settings" -> {
-                        wheelModeActive = false
                         navigateTo(screenFactory = { act -> SettingsScreen(act) })
                     }
                 }
@@ -522,13 +518,12 @@ class HomeScreen(
                 }
                 "ENTRIES", "STARRED" -> {
                     val id = item.id.removePrefix("entry_").toLongOrNull() ?: return
-                    wheelModeActive = false
+                    // Stay in Wheel Mode so EntryDetailScreen opens straight in Wheel Reader!
                     navigateTo(screenFactory = { act -> EntryDetailScreen(act, entryId = id) })
                 }
                 "PROMPTS" -> {
                     val idx = item.id.removePrefix("prompt_").toIntOrNull() ?: return
                     val prompt = JournalPrompts.ALL.getOrNull(idx) ?: return
-                    wheelModeActive = false
                     navigateTo(screenFactory = { act ->
                         EntryEditorScreen(act, entryId = null, initialPrompt = prompt.text)
                     })
@@ -554,7 +549,7 @@ class HomeScreen(
                     wheelStep = "HOME"
                     wheelSelectedIdx = 0
                 }
-                else -> wheelModeActive = false
+                else -> WheelModeSession.set(false)
             }
         }
 
@@ -616,15 +611,9 @@ class HomeScreen(
                 }
             },
             onDoubleClick = {
-                if (wheelModeActive) wheelGoBack()
-            },
-            onTripleClick = {
-                if (wheelModeActive) {
-                    wheelModeActive = false
-                } else {
+                if (WheelModeSession.toggle()) {
                     wheelStep = "HOME"
                     wheelSelectedIdx = 0
-                    wheelModeActive = true
                 }
             },
         )
@@ -912,7 +901,7 @@ class HomeScreen(
                                 wheelStep = "MED_MINUTES"
                             },
                             onBack = { wheelGoBack() },
-                            onExit = { wheelModeActive = false },
+                            onExit = { WheelModeSession.set(false) },
                         )
                     }
                     "MED_MINUTES" -> {
@@ -946,7 +935,7 @@ class HomeScreen(
                                 wheelStep = "MED_ACTIVE"
                             },
                             onBack = { wheelGoBack() },
-                            onExit = { wheelModeActive = false },
+                            onExit = { WheelModeSession.set(false) },
                         )
                     }
                     "MED_ACTIVE" -> {
@@ -973,7 +962,7 @@ class HomeScreen(
                                 }
                             },
                             onStopBack = { wheelGoBack() },
-                            onExit = { wheelModeActive = false },
+                            onExit = { WheelModeSession.set(false) },
                         )
                     }
                     else -> {
@@ -989,7 +978,7 @@ class HomeScreen(
                             "ENTRIES" -> "WHEEL MODE · PICK AN ENTRY"
                             "STARRED" -> "WHEEL MODE · STARRED ENTRIES"
                             "PROMPTS" -> "WHEEL MODE · PICK A PROMPT"
-                            else -> "WHEEL MODE · 3× TO EXIT"
+                            else -> "WHEEL MODE · 2× TO EXIT"
                         }
                         WheelModeScaffold(
                             title = headerTitle,
@@ -999,7 +988,7 @@ class HomeScreen(
                             onSelectIndex = { wheelSelectedIdx = it },
                             onActivate = { activateWheelItem(it) },
                             onBack = { wheelGoBack() },
-                            onExit = { wheelModeActive = false },
+                            onExit = { WheelModeSession.set(false) },
                         )
                     }
                 }

@@ -470,7 +470,7 @@ class WellnessScreen(
         val notificationsGranted by viewModel.notificationsGranted.collectAsState()
         val notifPermissionLauncher = rememberPermissionRequestLauncher(Manifest.permission.POST_NOTIFICATIONS)
 
-        var wheelModeActive by remember { mutableStateOf(false) }
+        val wheelModeActive by WheelModeSession.active.collectAsState()
         var wheelStep by remember { mutableStateOf("PATTERN") } // PATTERN, CYCLES, MINUTES, ACTIVE
         var wheelSelectedIdx by remember { mutableIntStateOf(0) }
         var wheelPattern by remember { mutableStateOf<BreathingPattern?>(BreathingPattern.BOX) }
@@ -540,7 +540,7 @@ class WellnessScreen(
                 }
                 "MINUTES" -> wheelStep = if (wheelPattern != null) "CYCLES" else "PATTERN"
                 "CYCLES" -> wheelStep = "PATTERN"
-                else -> wheelModeActive = false
+                else -> WheelModeSession.set(false)
             }
         }
 
@@ -585,14 +585,10 @@ class WellnessScreen(
                         ?.let { activatePatternItem(it) }
                 }
             },
-            onDoubleClick = { if (wheelModeActive) wheelGoBack() },
-            onTripleClick = {
-                if (wheelModeActive) {
-                    wheelModeActive = false
-                } else {
+            onDoubleClick = {
+                if (WheelModeSession.toggle()) {
                     wheelStep = if (timerRunning) "ACTIVE" else "PATTERN"
                     wheelSelectedIdx = 0
-                    wheelModeActive = true
                 }
             },
         )
@@ -1157,7 +1153,7 @@ class WellnessScreen(
                                     wheelStep = "MINUTES"
                                 },
                                 onBack = { wheelGoBack() },
-                                onExit = { wheelModeActive = false },
+                                onExit = { WheelModeSession.set(false) },
                             )
                         }
                         "MINUTES" -> {
@@ -1178,7 +1174,7 @@ class WellnessScreen(
                                     wheelStep = "ACTIVE"
                                 },
                                 onBack = { wheelGoBack() },
-                                onExit = { wheelModeActive = false },
+                                onExit = { WheelModeSession.set(false) },
                             )
                         }
                         "ACTIVE" -> {
@@ -1202,7 +1198,7 @@ class WellnessScreen(
                                     }
                                 },
                                 onStopBack = { wheelGoBack() },
-                                onExit = { wheelModeActive = false },
+                                onExit = { WheelModeSession.set(false) },
                             )
                         }
                         else -> {
@@ -1214,7 +1210,7 @@ class WellnessScreen(
                                 onSelectIndex = { wheelSelectedIdx = it },
                                 onActivate = { activatePatternItem(it) },
                                 onBack = { wheelGoBack() },
-                                onExit = { wheelModeActive = false },
+                                onExit = { WheelModeSession.set(false) },
                             )
                         }
                     }

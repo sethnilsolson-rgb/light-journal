@@ -330,7 +330,7 @@ class EntryDetailScreen(
         val playerDurationMs by viewModel.playerDurationMs.collectAsState()
         var zoomedPhotoName by remember { mutableStateOf<String?>(null) }
 
-        var wheelReaderActive by remember { mutableStateOf(false) }
+        val wheelReaderActive by WheelModeSession.active.collectAsState()
         val wheelScrollState = rememberScrollState()
         val smoothScroller = remember { SmoothWheelScrollEngine() }
         val coroutineScope = rememberCoroutineScope()
@@ -389,13 +389,7 @@ class EntryDetailScreen(
                     viewModel.toggleStar()
                 }
             },
-            onDoubleClick = {
-                if (wheelReaderActive) {
-                    wheelReaderActive = false
-                    goBack()
-                }
-            },
-            onTripleClick = { wheelReaderActive = !wheelReaderActive },
+            onDoubleClick = { WheelModeSession.toggle() },
         )
 
         LightTheme(colors = themeColors) {
@@ -759,9 +753,9 @@ class EntryDetailScreen(
                         ) {
                             Text(
                                 text = if (hasAudio) {
-                                    "Turn: Scroll · Click: Play/Pause · 2×: Back"
+                                    "Turn: Scroll · Click: Play/Pause · 2×: Exit"
                                 } else {
-                                    "Turn: Scroll · Click: Star · 2×: Back · 3×: Exit"
+                                    "Turn: Scroll · Click: Star · 2×: Exit Wheel"
                                 },
                                 style = LightThemeTokens.typography.detail.copy(
                                     fontSize = 14f.designVerticalPxToSp(),
