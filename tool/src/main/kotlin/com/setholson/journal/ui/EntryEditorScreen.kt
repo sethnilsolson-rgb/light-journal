@@ -3,6 +3,7 @@ package com.setholson.journal.ui
 import android.Manifest
 import android.os.SystemClock
 import android.view.KeyEvent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -17,12 +18,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,6 +33,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -145,6 +151,15 @@ class EntryEditorViewModel(
 
     private val _albumImages = MutableStateFlow<List<LightMedia.Item.Image>>(emptyList())
     val albumImages: StateFlow<List<LightMedia.Item.Image>> = _albumImages.asStateFlow()
+
+    private val _albumNeedsPermission = MutableStateFlow(false)
+    val albumNeedsPermission: StateFlow<Boolean> = _albumNeedsPermission.asStateFlow()
+
+    private val _albumLoading = MutableStateFlow(false)
+    val albumLoading: StateFlow<Boolean> = _albumLoading.asStateFlow()
+
+    suspend fun decodeAlbumThumbnail(item: LightMedia.Item.Image): ImageBitmap? =
+        runCatching { media.decodeImage(item) }.getOrNull()
 
     private val _customTags = MutableStateFlow<List<String>>(emptyList())
     val customTags: StateFlow<List<String>> = _customTags.asStateFlow()
@@ -700,13 +715,35 @@ class EntryEditorViewModel(
 
     // ---- Photos ----
 
-    fun openAlbumPicker() {
+    fun openAlbumPicker(requestPermission: () -> Unit) {
         _showAlbumPicker.value = true
+        loadAlbumPhotos(requestPermissionIfMissing = requestPermission)
+    }
+
+    fun refreshAlbumIfOpen() {
+        if (_showAlbumPicker.value) {
+            loadAlbumPhotos(requestPermissionIfMissing = null)
+        }
+    }
+
+    private fun loadAlbumPhotos(requestPermissionIfMissing: (() -> Unit)?) {
         viewModelScope.launch {
+            _albumLoading.value = true
+            val granted = checkPermission(Manifest.permission.READ_MEDIA_IMAGES).asKotlinResult
+                .getOrNull()?.permissionResult == LightServiceMethod.GetPermission.Result.Granted
+            if (!granted) {
+                _albumNeedsPermission.value = true
+                _albumImages.value = emptyList()
+                _albumLoading.value = false
+                requestPermissionIfMissing?.invoke()
+                return@launch
+            }
+            _albumNeedsPermission.value = false
             val images = withContext(Dispatchers.IO) {
                 runCatching { media.loadImages(limit = 60).items }.getOrDefault(emptyList())
             }
             _albumImages.value = images
+            _albumLoading.value = false
         }
     }
 
@@ -779,6 +816,7 @@ class EntryEditorScreen(
 
     private val repository = JournalRepository.open(lightContext)
     private val isForegroundFlow = MutableStateFlow(true)
+    private val resumeTickFlow = MutableStateFlow(0)
 
     override val viewModelClass: Class<EntryEditorViewModel>
         get() = EntryEditorViewModel::class.java
@@ -786,6 +824,7 @@ class EntryEditorScreen(
     override fun willShow() {
         super.willShow()
         isForegroundFlow.value = true
+        resumeTickFlow.value += 1
     }
 
     override fun willHide() {
@@ -824,6 +863,8 @@ class EntryEditorScreen(
     @Composable
     override fun Content() {
         val permissionLauncher = rememberPermissionRequestLauncher(Manifest.permission.RECORD_AUDIO)
+        val photoPermissionLauncher = rememberPermissionRequestLauncher(Manifest.permission.READ_MEDIA_IMAGES)
+        val resumeTick by resumeTickFlow.collectAsState()
         val themeColors by LightThemeController.colors.collectAsState()
         val draft by viewModel.draft.collectAsState()
         val activeField by viewModel.activeField.collectAsState()
@@ -832,6 +873,12 @@ class EntryEditorScreen(
         val transcribingItem by viewModel.transcribingItem.collectAsState()
         val showAlbumPicker by viewModel.showAlbumPicker.collectAsState()
         val albumImages by viewModel.albumImages.collectAsState()
+        val albumNeedsPermission by viewModel.albumNeedsPermission.collectAsState()
+        val albumLoading by viewModel.albumLoading.collectAsState()
+
+        LaunchedEffect(resumeTick) {
+            viewModel.refreshAlbumIfOpen()
+        }
         val showVoiceRecorder by viewModel.showVoiceRecorder.collectAsState()
         val recorderPhase by viewModel.recorderPhase.collectAsState()
         val recordElapsedMs by viewModel.recordElapsedMs.collectAsState()
@@ -1114,7 +1161,11 @@ class EntryEditorScreen(
                                 Box(
                                     modifier = Modifier
                                         .border(1.dp, content.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-                                        .lightClickable { viewModel.openAlbumPicker() }
+                                        .lightClickable {
+                                    viewModel.openAlbumPicker {
+                                        photoPermissionLauncher?.launch()
+                                    }
+                                }
                                         .padding(horizontal = 8.dp, vertical = 4.dp),
                                 ) {
                                     LightText(text = "+ Album", variant = LightTextVariant.Detail)
@@ -1339,40 +1390,119 @@ class EntryEditorScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     LightText(text = "Phone Album", variant = LightTextVariant.Subheading)
-                                    Box(
-                                        modifier = Modifier
-                                            .border(1.dp, content.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-                                            .lightClickable { viewModel.closeAlbumPicker() }
-                                            .padding(horizontal = 9.dp, vertical = 4.dp),
-                                    ) {
-                                        LightText(text = "Close", variant = LightTextVariant.Detail)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                                                .lightClickable {
+                                                    viewModel.openAlbumPicker {
+                                                        photoPermissionLauncher?.launch()
+                                                    }
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        ) {
+                                            LightText(text = "Refresh", variant = LightTextVariant.Detail)
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .border(1.dp, content.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+                                                .lightClickable { viewModel.closeAlbumPicker() }
+                                                .padding(horizontal = 9.dp, vertical = 4.dp),
+                                        ) {
+                                            LightText(text = "Close", variant = LightTextVariant.Detail)
+                                        }
                                     }
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
-                                if (albumImages.isEmpty()) {
-                                    LightText(
-                                        text = "No photos in album.",
-                                        variant = LightTextVariant.Detail,
-                                        lighten = true,
-                                    )
-                                } else {
-                                    LightScrollView(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                                        albumImages.forEach { img ->
-                                            val kb = (img.sizeBytes / 1024L).coerceAtLeast(1L)
-                                            Column(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .lightClickable { viewModel.attachAlbumPhoto(img) }
-                                                    .padding(vertical = 8.dp),
-                                            ) {
-                                                LightText(text = img.name, variant = LightTextVariant.Paragraph)
-                                                LightText(
-                                                    text = "$kb KB",
-                                                    variant = LightTextVariant.Detail,
-                                                    lighten = true,
-                                                )
+                                when {
+                                    albumLoading -> {
+                                        LightText(
+                                            text = "Loading phone album…",
+                                            variant = LightTextVariant.Detail,
+                                            lighten = true,
+                                        )
+                                    }
+                                    albumNeedsPermission -> {
+                                        LightText(
+                                            text = "Allow Photo Album permission to attach photos from your Light Phone camera.",
+                                            variant = LightTextVariant.Detail,
+                                            lighten = true,
+                                        )
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(content, RoundedCornerShape(6.dp))
+                                                .lightClickable { photoPermissionLauncher?.launch() }
+                                                .padding(vertical = 11.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = "Grant Photo Album Access",
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = bg,
+                                            )
+                                        }
+                                    }
+                                    albumImages.isEmpty() -> {
+                                        LightText(
+                                            text = "No photos found in phone album yet.",
+                                            variant = LightTextVariant.Detail,
+                                            lighten = true,
+                                        )
+                                    }
+                                    else -> {
+                                        LightScrollView(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                            albumImages.forEach { img ->
+                                                val kb = (img.sizeBytes / 1024L).coerceAtLeast(1L)
+                                                var thumb by remember(img.id) { mutableStateOf<ImageBitmap?>(null) }
+                                                LaunchedEffect(img.id) {
+                                                    thumb = viewModel.decodeAlbumThumbnail(img)
+                                                }
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .lightClickable { viewModel.attachAlbumPhoto(img) }
+                                                        .padding(vertical = 8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(52.dp)
+                                                            .clip(RoundedCornerShape(4.dp))
+                                                            .border(1.dp, content.copy(alpha = 0.25f), RoundedCornerShape(4.dp)),
+                                                        contentAlignment = Alignment.Center,
+                                                    ) {
+                                                        val bmp = thumb
+                                                        if (bmp != null) {
+                                                            Image(
+                                                                bitmap = bmp,
+                                                                contentDescription = img.name,
+                                                                contentScale = ContentScale.Crop,
+                                                                modifier = Modifier.fillMaxSize(),
+                                                            )
+                                                        } else {
+                                                            LightText(text = "IMG", variant = LightTextVariant.Detail, lighten = true)
+                                                        }
+                                                    }
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        LightText(
+                                                            text = img.name,
+                                                            variant = LightTextVariant.Paragraph,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                        LightText(
+                                                            text = "$kb KB · Tap to attach",
+                                                            variant = LightTextVariant.Detail,
+                                                            lighten = true,
+                                                        )
+                                                    }
+                                                }
+                                                HorizontalDivider(thickness = 0.5.dp, color = content.copy(alpha = 0.16f))
                                             }
-                                            HorizontalDivider(thickness = 0.5.dp, color = content.copy(alpha = 0.16f))
                                         }
                                     }
                                 }

@@ -1,6 +1,8 @@
 package com.setholson.journal.ui
 
+import android.Manifest
 import android.view.KeyEvent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -12,15 +14,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
@@ -41,6 +52,10 @@ import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
+import com.thelightphone.sdk.checkPermission
+import com.thelightphone.sdk.rememberPermissionRequestLauncher
+import com.thelightphone.sdk.shared.LightServiceMethod
+import com.thelightphone.sdk.shared.asKotlinResult
 import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
@@ -80,6 +95,15 @@ class ImportExportViewModel(
 
     private val _albumImages = MutableStateFlow<List<LightMedia.Item.Image>>(emptyList())
     val albumImages: StateFlow<List<LightMedia.Item.Image>> = _albumImages.asStateFlow()
+
+    private val _albumNeedsPermission = MutableStateFlow(false)
+    val albumNeedsPermission: StateFlow<Boolean> = _albumNeedsPermission.asStateFlow()
+
+    private val _albumLoading = MutableStateFlow(false)
+    val albumLoading: StateFlow<Boolean> = _albumLoading.asStateFlow()
+
+    suspend fun decodeAlbumThumbnail(item: LightMedia.Item.Image): ImageBitmap? =
+        runCatching { media.decodeImage(item) }.getOrNull()
 
     private val _selectedImageIds = MutableStateFlow<Set<Long>>(emptySet())
     val selectedImageIds: StateFlow<Set<Long>> = _selectedImageIds.asStateFlow()
@@ -265,16 +289,38 @@ class ImportExportViewModel(
         _serverUrl.value = null
     }
 
-    fun openAlbumConsolidation() {
+    fun openAlbumConsolidation(requestPermission: () -> Unit) {
         stopServer()
         _showAlbumImport.value = true
         _selectedImageIds.value = emptySet()
+        loadAlbumConsolidation(requestPermissionIfMissing = requestPermission)
+    }
+
+    fun refreshAlbumIfOpen() {
+        if (_showAlbumImport.value) {
+            loadAlbumConsolidation(requestPermissionIfMissing = null)
+        }
+    }
+
+    private fun loadAlbumConsolidation(requestPermissionIfMissing: (() -> Unit)?) {
         viewModelScope.launch {
+            _albumLoading.value = true
             _hasTranscriptionKey.value = TranscriptionService.isConfigured(repository.getSettings())
+            val granted = checkPermission(Manifest.permission.READ_MEDIA_IMAGES).asKotlinResult
+                .getOrNull()?.permissionResult == LightServiceMethod.GetPermission.Result.Granted
+            if (!granted) {
+                _albumNeedsPermission.value = true
+                _albumImages.value = emptyList()
+                _albumLoading.value = false
+                requestPermissionIfMissing?.invoke()
+                return@launch
+            }
+            _albumNeedsPermission.value = false
             val imgs = withContext(Dispatchers.IO) {
                 runCatching { media.loadImages(limit = 150).items }.getOrDefault(emptyList())
             }
             _albumImages.value = imgs
+            _albumLoading.value = false
         }
     }
 
@@ -373,6 +419,13 @@ class ImportExportScreen(
 
     override fun createViewModel() = ImportExportViewModel(repository, lightContext.media)
 
+    private val resumeTickFlow = MutableStateFlow(0)
+
+    override fun willShow() {
+        super.willShow()
+        resumeTickFlow.value += 1
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
         if (isWheelButtonKey(keyCode)) true else super.onKeyDown(keyCode, event)
 
@@ -384,13 +437,21 @@ class ImportExportScreen(
 
     @Composable
     override fun Content() {
+        val photoPermissionLauncher = rememberPermissionRequestLauncher(Manifest.permission.READ_MEDIA_IMAGES)
+        val resumeTick by resumeTickFlow.collectAsState()
         val themeColors by LightThemeController.colors.collectAsState()
         val serverUrl by viewModel.serverUrl.collectAsState()
         val status by viewModel.status.collectAsState()
         val reports by viewModel.reports.collectAsState()
         val showAlbum by viewModel.showAlbumImport.collectAsState()
         val albumImages by viewModel.albumImages.collectAsState()
+        val albumNeedsPermission by viewModel.albumNeedsPermission.collectAsState()
+        val albumLoading by viewModel.albumLoading.collectAsState()
         val selectedIds by viewModel.selectedImageIds.collectAsState()
+
+        LaunchedEffect(resumeTick) {
+            viewModel.refreshAlbumIfOpen()
+        }
         val hasTranscriptionKey by viewModel.hasTranscriptionKey.collectAsState()
         val backupSummary by viewModel.backupSummary.collectAsState()
         val settings by viewModel.settings.collectAsState()
@@ -813,7 +874,11 @@ class ImportExportScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .border(1.dp, content.copy(alpha = 0.7f), RoundedCornerShape(5.dp))
-                                    .lightClickable { viewModel.openAlbumConsolidation() }
+                                    .lightClickable {
+                                    viewModel.openAlbumConsolidation {
+                                        photoPermissionLauncher?.launch()
+                                    }
+                                }
                                     .padding(vertical = 10.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -886,32 +951,94 @@ class ImportExportScreen(
                                 }
                             }
                             Spacer(modifier = Modifier.height(8.dp))
-                            if (albumImages.isEmpty()) {
-                                LightText(
-                                    text = "No photos in album.",
-                                    variant = LightTextVariant.Detail,
-                                    lighten = true,
-                                )
-                            } else {
-                                LightScrollView(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                                    albumImages.forEach { img ->
-                                        val checked = img.id in selectedIds
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .lightClickable { viewModel.toggleAlbumImage(img.id) }
-                                                .padding(vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            LightText(
-                                                text = if (checked) "[✓] ${img.name}" else "[ ] ${img.name}",
-                                                variant = LightTextVariant.Paragraph,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                        }
-                                        HorizontalDivider(thickness = 0.5.dp, color = content.copy(alpha = 0.16f))
+                            when {
+                                albumLoading -> {
+                                    LightText(
+                                        text = "Loading phone album…",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                    )
+                                }
+                                albumNeedsPermission -> {
+                                    LightText(
+                                        text = "Allow Photo Album permission to import photos from your Light Phone camera.",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(content, RoundedCornerShape(6.dp))
+                                            .lightClickable { photoPermissionLauncher?.launch() }
+                                            .padding(vertical = 11.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "Grant Photo Album Access",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = bg,
+                                        )
                                     }
                                 }
+                                albumImages.isEmpty() -> {
+                                    LightText(
+                                        text = "No photos found in phone album yet.",
+                                        variant = LightTextVariant.Detail,
+                                        lighten = true,
+                                    )
+                                }
+                                else -> {
+                                    LightScrollView(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                        albumImages.forEach { img ->
+                                            val checked = img.id in selectedIds
+                                            var thumb by remember(img.id) { mutableStateOf<ImageBitmap?>(null) }
+                                            LaunchedEffect(img.id) {
+                                                thumb = viewModel.decodeAlbumThumbnail(img)
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .lightClickable { viewModel.toggleAlbumImage(img.id) }
+                                                    .padding(vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(48.dp)
+                                                        .clip(RoundedCornerShape(4.dp))
+                                                        .border(
+                                                            width = if (checked) 2.dp else 1.dp,
+                                                            color = content.copy(alpha = if (checked) 1f else 0.25f),
+                                                            shape = RoundedCornerShape(4.dp),
+                                                        ),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    val bmp = thumb
+                                                    if (bmp != null) {
+                                                        Image(
+                                                            bitmap = bmp,
+                                                            contentDescription = img.name,
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier.fillMaxSize(),
+                                                        )
+                                                    } else {
+                                                        LightText(text = "IMG", variant = LightTextVariant.Detail, lighten = true)
+                                                    }
+                                                }
+                                                LightText(
+                                                    text = if (checked) "[✓] ${img.name}" else "[ ] ${img.name}",
+                                                    variant = LightTextVariant.Paragraph,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                            }
+                                            HorizontalDivider(thickness = 0.5.dp, color = content.copy(alpha = 0.16f))
+                                        }
+                                    }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 if (hasTranscriptionKey) {
                                     Row(
@@ -988,6 +1115,7 @@ class ImportExportScreen(
                                             color = if (selectedIds.isNotEmpty()) bg else content,
                                         )
                                     }
+                                }
                                 }
                             }
                         }
