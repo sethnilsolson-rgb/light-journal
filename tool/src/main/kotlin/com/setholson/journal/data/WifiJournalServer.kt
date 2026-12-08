@@ -307,6 +307,13 @@ class WifiJournalServer(
                 method == "POST" && path == "/import/journal" -> {
                     handleJournalImport(input, output, contentType, contentLength)
                 }
+                method == "POST" && path == "/api/repair" -> {
+                    JournalUsbSync.processUsbImportFolder(repository)
+                    val report = repository.repairAndCleanImportedJournal()
+                    val summary = report.toSummaryLine()
+                    onConfigSaved(summary)
+                    sendResponse(output, 200, "text/plain; charset=utf-8", summary.toByteArray(Charsets.UTF_8))
+                }
                 method == "POST" && path == "/import/photos" -> {
                     handlePhysicalPhotoUpload(input, output, contentType, contentLength)
                 }
@@ -484,51 +491,166 @@ class WifiJournalServer(
 
         val settings = repository.getSettings()
         var totalEntries = 0
+        var totalRepaired = 0
         var totalPhotos = 0
         var totalAudio = 0
         var totalSkipped = 0
         val labels = mutableSetOf<String>()
 
-        for (filePart in fileParts) {
-            val fileName = filePart.fileName!!
-            val lower = fileName.lowercase(Locale.US)
-            val batch = runCatching {
-                when {
-                    lower.endsWith(".zip") -> {
-                        JournalImportParser.parseZipExport(
-                            zipBytes = filePart.bytes,
-                            photosDir = repository.photosDir,
-                            useCelsius = settings.useCelsius,
-                            audioDir = repository.audioDir,
-                        )
-                    }
-                    lower.endsWith(".json") -> {
-                        JournalImportParser.parseDayOneJson(
-                            rawJson = filePart.bytes.toString(Charsets.UTF_8),
-                            useCelsius = settings.useCelsius,
-                        )
-                    }
-                    lower.endsWith(".md") || lower.endsWith(".txt") -> {
-                        val note = JournalImportParser.parseNoteFile(fileName, filePart.bytes.toString(Charsets.UTF_8))
-                        ParsedImportBatch(listOf(note), 0, "Notes")
-                    }
-                    JournalImportParser.isAudioFileName(lower) -> {
-                        val ext = fileName.substringAfterLast('.', "m4a")
-                        val saved = repository.saveAudioBytes(filePart.bytes, ext)
-                        val entry = JournalImportParser.parseStandaloneAudioEntry(fileName, saved)
-                        ParsedImportBatch(listOf(entry), 0, "Voice Memos", extractedAudioCount = 1)
-                    }
-                    else -> null
-                }
-            }.getOrNull()
+        val zipParts = fileParts.filter { it.fileName!!.lowercase(Locale.US).endsWith(".zip") }
+        val jsonParts = fileParts.filter { it.fileName!!.lowercase(Locale.US).endsWith(".json") }
+        val textParts = fileParts.filter {
+            val l = it.fileName!!.lowercase(Locale.US)
+            l.endsWith(".md") || l.endsWith(".txt")
+        }
+        val photoParts = fileParts.filter { JournalImportParser.isPhotoFileName(it.fileName!!.lowercase(Locale.US)) }
+        val audioParts = fileParts.filter { JournalImportParser.isAudioFileName(it.fileName!!.lowercase(Locale.US)) }
 
+        for (zipPart in zipParts) {
+            val batch = runCatching {
+                JournalImportParser.parseZipExport(
+                    zipBytes = zipPart.bytes,
+                    photosDir = repository.photosDir,
+                    useCelsius = settings.useCelsius,
+                    audioDir = repository.audioDir,
+                )
+            }.getOrNull()
             if (batch != null) {
                 val report = repository.importBatch(batch)
                 totalEntries += report.entriesImported
+                totalRepaired += report.entriesRepaired
                 totalPhotos += report.photosImported
                 totalAudio += report.audioImported
                 totalSkipped += report.skippedDuplicates
                 labels += report.sourceLabel
+            }
+        }
+
+        if (jsonParts.isNotEmpty()) {
+            val availablePhotoMap = mutableMapOf<String, String>()
+            val availableAudioMap = mutableMapOf<String, String>()
+            for (photo in photoParts) {
+                val name = photo.fileName!!
+                val lower = name.substringAfterLast('/').lowercase(Locale.US)
+                val saved = JournalImportParser.writeOrReuseMediaBytes(
+                    bytes = photo.bytes,
+                    originalFileName = name,
+                    targetDir = repository.photosDir,
+                    fallbackPrefix = "imp",
+                    defaultExt = lower.substringAfterLast('.', "jpg"),
+                )
+                availablePhotoMap[name.lowercase(Locale.US)] = saved
+                availablePhotoMap[lower] = saved
+                availablePhotoMap[lower.substringBeforeLast('.')] = saved
+                totalPhotos++
+            }
+            for (audio in audioParts) {
+                val name = audio.fileName!!
+                val lower = name.substringAfterLast('/').lowercase(Locale.US)
+                val saved = JournalImportParser.writeOrReuseMediaBytes(
+                    bytes = audio.bytes,
+                    originalFileName = name,
+                    targetDir = repository.audioDir,
+                    fallbackPrefix = "imp_audio",
+                    defaultExt = lower.substringAfterLast('.', "m4a"),
+                )
+                availableAudioMap[name.lowercase(Locale.US)] = saved
+                availableAudioMap[lower] = saved
+                availableAudioMap[lower.substringBeforeLast('.')] = saved
+                totalAudio++
+            }
+            var isLightJournalBackup = false
+            for (jsonPart in jsonParts) {
+                val batch = runCatching {
+                    JournalImportParser.parseDayOneJson(
+                        rawJson = jsonPart.bytes.toString(Charsets.UTF_8),
+                        availablePhotoMap = availablePhotoMap,
+                        useCelsius = settings.useCelsius,
+                        availableAudioMap = availableAudioMap,
+                        existingPhotosDir = repository.photosDir,
+                        existingAudioDir = repository.audioDir,
+                    )
+                }.getOrNull()
+                if (batch != null) {
+                    if (batch.sourceLabel == "Light Journal Backup") isLightJournalBackup = true
+                    val report = repository.importBatch(batch)
+                    totalEntries += report.entriesImported
+                    totalRepaired += report.entriesRepaired
+                    totalSkipped += report.skippedDuplicates
+                    labels += report.sourceLabel
+                }
+            }
+            if (!isLightJournalBackup) {
+                for (textPart in textParts) {
+                    val fileName = textPart.fileName!!
+                    val raw = textPart.bytes.toString(Charsets.UTF_8)
+                    if (JournalImportParser.isBackupReadmeFile(fileName, raw)) continue
+                    val entries = if (JournalImportParser.isCombinedJournalExportMarkdown(raw)) {
+                        JournalImportParser.parseCombinedJournalMarkdown(
+                            raw, availablePhotoMap, availableAudioMap, repository.photosDir, repository.audioDir,
+                        )
+                    } else {
+                        listOf(
+                            JournalImportParser.parseNoteFile(
+                                fileName, raw, availablePhotoMap, availableAudioMap, repository.photosDir, repository.audioDir,
+                            ),
+                        )
+                    }
+                    val report = repository.importBatch(ParsedImportBatch(entries, 0, "Notes"))
+                    totalEntries += report.entriesImported
+                    totalRepaired += report.entriesRepaired
+                    totalSkipped += report.skippedDuplicates
+                    labels += report.sourceLabel
+                }
+            }
+        } else {
+            for (textPart in textParts) {
+                val fileName = textPart.fileName!!
+                val raw = textPart.bytes.toString(Charsets.UTF_8)
+                if (JournalImportParser.isBackupReadmeFile(fileName, raw)) continue
+                val entries = if (JournalImportParser.isCombinedJournalExportMarkdown(raw)) {
+                    JournalImportParser.parseCombinedJournalMarkdown(
+                        raw, existingPhotosDir = repository.photosDir, existingAudioDir = repository.audioDir,
+                    )
+                } else {
+                    listOf(
+                        JournalImportParser.parseNoteFile(
+                            fileName, raw, existingPhotosDir = repository.photosDir, existingAudioDir = repository.audioDir,
+                        ),
+                    )
+                }
+                val report = repository.importBatch(ParsedImportBatch(entries, 0, "Notes"))
+                totalEntries += report.entriesImported
+                totalRepaired += report.entriesRepaired
+                totalSkipped += report.skippedDuplicates
+                labels += report.sourceLabel
+            }
+            for (audioPart in audioParts) {
+                val fileName = audioPart.fileName!!
+                if (repository.attachIncomingAudioFile(fileName, audioPart.bytes)) {
+                    totalAudio++
+                    totalRepaired++
+                    labels += "Relinked Voice Memos"
+                } else {
+                    val ext = fileName.substringAfterLast('.', "m4a")
+                    val saved = repository.saveAudioBytes(audioPart.bytes, ext)
+                    val entry = JournalImportParser.parseStandaloneAudioEntry(fileName, saved)
+                    val report = repository.importBatch(
+                        ParsedImportBatch(listOf(entry), 0, "Voice Memos", extractedAudioCount = 1),
+                    )
+                    totalEntries += report.entriesImported
+                    totalAudio += report.audioImported
+                    totalSkipped += report.skippedDuplicates
+                    labels += report.sourceLabel
+                }
+            }
+            for (photoPart in photoParts) {
+                val fileName = photoPart.fileName!!
+                if (repository.attachIncomingPhotoFile(fileName, photoPart.bytes)) {
+                    totalPhotos++
+                    totalRepaired++
+                    labels += "Relinked Photos"
+                }
             }
         }
 
@@ -538,10 +660,17 @@ class WifiJournalServer(
             skippedDuplicates = totalSkipped,
             sourceLabel = labels.joinToString(" + ").ifBlank { "Import" },
             audioImported = totalAudio,
+            entriesRepaired = totalRepaired,
         )
         onImportComplete(combined)
 
-        val msg = "Imported $totalEntries entries, $totalPhotos photos, $totalAudio voice memos ($totalSkipped duplicates skipped)."
+        val msg = buildString {
+            append("Imported $totalEntries entries")
+            if (totalRepaired > 0) append(", repaired/relinked $totalRepaired")
+            if (totalPhotos > 0) append(", $totalPhotos photos")
+            if (totalAudio > 0) append(", $totalAudio voice memos")
+            append(" ($totalSkipped duplicates skipped).")
+        }
         sendResponse(output, 200, "text/plain; charset=utf-8", msg.toByteArray(Charsets.UTF_8))
     }
 
@@ -1033,9 +1162,10 @@ class WifiJournalServer(
 
     <div class="card">
       <h2>2. Import Backup, Day One (.zip / .json), or Notes (.md / .txt)</h2>
-      <p class="sub" style="margin-bottom:10px;">Restores Light Journal Full Backup <code>.zip</code> archives (entries, photos &amp; voice memos) as well as Day One exports and Markdown/text notes.</p>
-      <input type="file" id="journalFiles" multiple accept=".zip,.json,.md,.txt,.m4a,.mp3,.wav,.aac,.ogg" />
+      <p class="sub" style="margin-bottom:10px;">Restores Light Journal Full Backup <code>.zip</code> archives (or unzipped backup files) with all entries, photos &amp; voice memos, and automatically heals missing audio/photo links.</p>
+      <input type="file" id="journalFiles" multiple accept=".zip,.json,.md,.txt,.m4a,.mp3,.wav,.aac,.ogg,.jpg,.jpeg,.png" />
       <button onclick="uploadJournal()">Import Files</button>
+      <button class="sec" onclick="repairJournal()">Clean Up &amp; Repair Imports</button>
       <div id="journalStatus" class="status"></div>
     </div>
 
@@ -1268,6 +1398,15 @@ async function uploadJournal() {
   for (const f of files) fd.append('file', f, f.name);
   try {
     const res = await fetch('/import/journal', { method: 'POST', body: fd });
+    st.textContent = await res.text();
+    loadEntries();
+  } catch (e) { st.textContent = 'Error: ' + e; }
+}
+async function repairJournal() {
+  const st = document.getElementById('journalStatus');
+  st.textContent = 'Cleaning up duplicates & relinking voice memos…';
+  try {
+    const res = await fetch('/api/repair', { method: 'POST' });
     st.textContent = await res.text();
     loadEntries();
   } catch (e) { st.textContent = 'Error: ' + e; }

@@ -130,7 +130,53 @@ data class ImportReport(
     val skippedDuplicates: Int,
     val sourceLabel: String,
     val audioImported: Int = 0,
+    val entriesRepaired: Int = 0,
 )
+
+data class JournalRepairReport(
+    val giantEntriesRemoved: Int = 0,
+    val readmeEntriesRemoved: Int = 0,
+    val duplicatesMerged: Int = 0,
+    val voiceMemosRelinked: Int = 0,
+    val photosRelinked: Int = 0,
+    val frontmatterCleaned: Int = 0,
+    val standaloneVoiceStubsRemoved: Int = 0,
+    val brokenAudioRemaining: Int = 0,
+    val finalEntryCount: Int = 0,
+) {
+    val anythingChanged: Boolean
+        get() = giantEntriesRemoved > 0 ||
+            readmeEntriesRemoved > 0 ||
+            duplicatesMerged > 0 ||
+            voiceMemosRelinked > 0 ||
+            photosRelinked > 0 ||
+            frontmatterCleaned > 0 ||
+            standaloneVoiceStubsRemoved > 0
+
+    fun toSummaryLine(): String {
+        val parts = buildList {
+            if (giantEntriesRemoved > 0) add("removed $giantEntriesRemoved combined export")
+            if (readmeEntriesRemoved > 0) add("removed $readmeEntriesRemoved README")
+            if (duplicatesMerged > 0) add("merged $duplicatesMerged duplicate${if (duplicatesMerged == 1) "" else "s"}")
+            if (voiceMemosRelinked > 0) add("relinked $voiceMemosRelinked voice memo${if (voiceMemosRelinked == 1) "" else "s"}")
+            if (photosRelinked > 0) add("relinked $photosRelinked photo${if (photosRelinked == 1) "" else "s"}")
+            if (frontmatterCleaned > 0) add("cleaned $frontmatterCleaned formatted note${if (frontmatterCleaned == 1) "" else "s"}")
+            if (standaloneVoiceStubsRemoved > 0 && voiceMemosRelinked == 0) {
+                add("cleaned $standaloneVoiceStubsRemoved voice stub${if (standaloneVoiceStubsRemoved == 1) "" else "s"}")
+            }
+        }
+        return when {
+            parts.isEmpty() && brokenAudioRemaining == 0 ->
+                "Journal looks clean ($finalEntryCount entries)."
+            parts.isEmpty() ->
+                "No duplicates found. $brokenAudioRemaining missing voice file${if (brokenAudioRemaining == 1) "" else "s"} — re-upload your backup .zip to restore."
+            brokenAudioRemaining > 0 ->
+                "Repaired: ${parts.joinToString(", ")}. ($brokenAudioRemaining voice file${if (brokenAudioRemaining == 1) "" else "s"} still missing — re-upload your backup .zip to restore.)"
+            else ->
+                "Repaired: ${parts.joinToString(", ")}. ($finalEntryCount clean entries)"
+        }
+    }
+}
 
 data class CitySearchResult(
     val displayName: String,

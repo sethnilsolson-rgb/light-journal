@@ -1,5 +1,6 @@
 package com.setholson.journal.data
 
+import com.setholson.journal.db.JournalDao
 import com.setholson.journal.db.JournalDatabase
 import com.setholson.journal.db.JournalEntryEntity
 import com.setholson.journal.db.JournalSettingEntity
@@ -8,6 +9,7 @@ import com.setholson.journal.db.WellnessSessionEntity
 import com.setholson.journal.model.ImportReport
 import com.setholson.journal.model.JournalEntry
 import com.setholson.journal.model.JournalMood
+import com.setholson.journal.model.JournalRepairReport
 import com.setholson.journal.model.JournalSettings
 import com.setholson.journal.model.JournalStats
 import com.setholson.journal.model.PendingTranscription
@@ -32,10 +34,11 @@ data class BackupSummary(
     val totalMediaBytes: Long = 0L,
 )
 
-class JournalRepository(
-    private val database: JournalDatabase,
+class JournalRepository internal constructor(
+    private val dao: JournalDao,
     private val filesDir: File,
 ) {
+    constructor(database: JournalDatabase, filesDir: File) : this(database.journalDao(), filesDir)
     private val json = Json { ignoreUnknownKeys = true }
 
     val rootFilesDir: File
@@ -48,7 +51,7 @@ class JournalRepository(
         get() = File(filesDir, "journal_audio").apply { if (!exists()) mkdirs() }
 
     suspend fun getBackupSummary(): BackupSummary = withContext(Dispatchers.IO) {
-        val entries = database.journalDao().getAllEntriesDesc()
+        val entries = dao.getAllEntriesDesc()
         val photoFiles = photosDir.listFiles()?.filter { it.isFile }.orEmpty()
         val audioFiles = audioDir.listFiles()?.filter { it.isFile }.orEmpty()
         val totalBytes = photoFiles.sumOf { it.length() } + audioFiles.sumOf { it.length() }
@@ -65,12 +68,12 @@ class JournalRepository(
     // -------------------------------------------------------------------------
 
     suspend fun getSettings(): JournalSettings = withContext(Dispatchers.IO) {
-        val raw = database.journalDao().getSetting(KEY_SETTINGS) ?: return@withContext JournalSettings()
+        val raw = dao.getSetting(KEY_SETTINGS) ?: return@withContext JournalSettings()
         runCatching { json.decodeFromString<JournalSettings>(raw) }.getOrDefault(JournalSettings())
     }
 
     suspend fun saveSettings(settings: JournalSettings) = withContext(Dispatchers.IO) {
-        database.journalDao().putSetting(
+        dao.putSetting(
             JournalSettingEntity(KEY_SETTINGS, json.encodeToString(settings))
         )
     }
@@ -80,16 +83,16 @@ class JournalRepository(
     // -------------------------------------------------------------------------
 
     suspend fun getAllEntries(): List<JournalEntry> = withContext(Dispatchers.IO) {
-        database.journalDao().getAllEntriesDesc().map { it.toModel() }
+        dao.getAllEntriesDesc().map { it.toModel() }
     }
 
     suspend fun getEntryById(id: Long): JournalEntry? = withContext(Dispatchers.IO) {
-        database.journalDao().getEntryById(id)?.toModel()
+        dao.getEntryById(id)?.toModel()
     }
 
     suspend fun getEntryByExternalId(externalId: String): JournalEntry? = withContext(Dispatchers.IO) {
         if (externalId.isBlank()) return@withContext null
-        database.journalDao().getEntryByExternalId(externalId)?.toModel()
+        dao.getEntryByExternalId(externalId)?.toModel()
     }
 
     suspend fun getOnThisDayEntries(now: Calendar = Calendar.getInstance()): List<JournalEntry> =
@@ -97,7 +100,7 @@ class JournalRepository(
             val year = now.get(Calendar.YEAR)
             val month = now.get(Calendar.MONTH) + 1
             val day = now.get(Calendar.DAY_OF_MONTH)
-            database.journalDao().getOnThisDayEntries(month, day, year).map { it.toModel() }
+            dao.getOnThisDayEntries(month, day, year).map { it.toModel() }
         }
 
     suspend fun hasEntryToday(now: Calendar = Calendar.getInstance()): Boolean =
@@ -105,7 +108,7 @@ class JournalRepository(
             val year = now.get(Calendar.YEAR)
             val month = now.get(Calendar.MONTH) + 1
             val day = now.get(Calendar.DAY_OF_MONTH)
-            database.journalDao().getEntriesForDate(year, month, day).isNotEmpty()
+            dao.getEntriesForDate(year, month, day).isNotEmpty()
         }
 
     suspend fun searchEntries(
@@ -117,10 +120,10 @@ class JournalRepository(
     ): List<JournalEntry> = withContext(Dispatchers.IO) {
         val base = when {
             onlyOnThisDay -> getOnThisDayEntries()
-            onlyStarred -> database.journalDao().getStarredEntries().map { it.toModel() }
-            onlyPhotos -> database.journalDao().getEntriesWithPhotos().map { it.toModel() }
-            onlyAudio -> database.journalDao().getEntriesWithAudio().map { it.toModel() }
-            else -> database.journalDao().getAllEntriesDesc().map { it.toModel() }
+            onlyStarred -> dao.getStarredEntries().map { it.toModel() }
+            onlyPhotos -> dao.getEntriesWithPhotos().map { it.toModel() }
+            onlyAudio -> dao.getEntriesWithAudio().map { it.toModel() }
+            else -> dao.getAllEntriesDesc().map { it.toModel() }
         }
         val q = query.trim().lowercase(Locale.US)
         if (q.isBlank()) return@withContext base
@@ -150,7 +153,7 @@ class JournalRepository(
             month = cal.get(Calendar.MONTH) + 1,
             dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
         )
-        val id = database.journalDao().upsertEntry(normalized.toEntity())
+        val id = dao.upsertEntry(normalized.toEntity())
         JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
         id
     }
@@ -162,27 +165,36 @@ class JournalRepository(
             month = cal.get(Calendar.MONTH) + 1,
             dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
         )
-        val id = database.journalDao().upsertEntry(normalized.toEntity())
+        val id = dao.upsertEntry(normalized.toEntity())
         JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
         id
     }
 
     suspend fun toggleStar(entryId: Long): JournalEntry? = withContext(Dispatchers.IO) {
-        val existing = database.journalDao().getEntryById(entryId) ?: return@withContext null
+        val existing = dao.getEntryById(entryId) ?: return@withContext null
         val updated = existing.copy(starred = !existing.starred, updatedAtEpochMs = System.currentTimeMillis())
-        database.journalDao().upsertEntry(updated)
+        dao.upsertEntry(updated)
         JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
         updated.toModel()
     }
 
     suspend fun deleteEntry(entryId: Long) = withContext(Dispatchers.IO) {
-        val existing = database.journalDao().getEntryById(entryId)?.toModel()
-        database.journalDao().deleteEntry(entryId)
-        existing?.photoFiles?.forEach { rel ->
-            runCatching { File(photosDir, rel).delete() }
-        }
-        existing?.audioFiles?.forEach { rel ->
-            runCatching { File(audioDir, rel).delete() }
+        val existing = dao.getEntryById(entryId)?.toModel()
+        dao.deleteEntry(entryId)
+        if (existing != null) {
+            val remaining = dao.getAllEntriesDesc().map { it.toModel() }
+            val stillUsedPhotos = remaining.flatMap { it.photoFiles }.map { it.substringAfterLast('/') }.toSet()
+            val stillUsedAudios = remaining.flatMap { it.audioFiles }.map { it.substringAfterLast('/') }.toSet()
+            existing.photoFiles.forEach { rel ->
+                if (rel.substringAfterLast('/') !in stillUsedPhotos) {
+                    runCatching { getPhotoFile(rel).delete() }
+                }
+            }
+            existing.audioFiles.forEach { rel ->
+                if (rel.substringAfterLast('/') !in stillUsedAudios) {
+                    runCatching { getAudioFile(rel).delete() }
+                }
+            }
         }
         JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
     }
@@ -209,7 +221,16 @@ class JournalRepository(
             fileName
         }
 
-    fun getPhotoFile(relativeName: String): File = File(photosDir, relativeName)
+    fun getPhotoFile(relativeName: String): File {
+        val direct = File(photosDir, relativeName)
+        if (direct.isFile) return direct
+        val base = relativeName.substringAfterLast('/')
+        if (base != relativeName) {
+            val flat = File(photosDir, base)
+            if (flat.isFile) return flat
+        }
+        return direct
+    }
 
     // -------------------------------------------------------------------------
     // Voice Memos (Recordings & Audio Imports)
@@ -229,7 +250,16 @@ class JournalRepository(
             fileName
         }
 
-    fun getAudioFile(relativeName: String): File = File(audioDir, relativeName)
+    fun getAudioFile(relativeName: String): File {
+        val direct = File(audioDir, relativeName)
+        if (direct.isFile) return direct
+        val base = relativeName.substringAfterLast('/')
+        if (base != relativeName) {
+            val flat = File(audioDir, base)
+            if (flat.isFile) return flat
+        }
+        return direct
+    }
 
     // -------------------------------------------------------------------------
     // Imports (Day One JSON/ZIP, Notes MD/TXT, Voice Memos, Physical Journal Photos)
@@ -237,17 +267,60 @@ class JournalRepository(
 
     suspend fun importBatch(batch: ParsedImportBatch): ImportReport = withContext(Dispatchers.IO) {
         var imported = 0
+        var repaired = 0
         var skipped = 0
-        for (entry in batch.entries) {
-            val extId = entry.externalId
-            if (extId.isNotBlank() && database.journalDao().getEntryByExternalId(extId) != null) {
+
+        val existingList = dao.getAllEntriesDesc().map { it.toModel() }.toMutableList()
+        val standaloneStubsToRemove = mutableSetOf<Long>()
+
+        for (rawEntry in batch.entries) {
+            if (isBackupReadmeEntry(rawEntry)) {
                 skipped++
                 continue
             }
-            database.journalDao().upsertEntry(entry.toEntity())
+
+            // Resolve any media refs that already exist on disk before matching/saving
+            val entry = rawEntry.copy(
+                photoFiles = rawEntry.photoFiles.map { ref ->
+                    if (getPhotoFile(ref).isFile) getPhotoFile(ref).name
+                    else JournalImportParser.findMatchingMediaFileOnDisk(ref, photosDir) ?: ref
+                }.distinct(),
+                audioFiles = rawEntry.audioFiles.map { ref ->
+                    if (getAudioFile(ref).isFile) getAudioFile(ref).name
+                    else JournalImportParser.findMatchingMediaFileOnDisk(ref, audioDir) ?: ref
+                }.distinct(),
+            )
+
+            // Match existing entry by externalId first, then by same-day content match
+            val matchIdx = findMatchingEntryIndex(existingList, entry)
+            if (matchIdx >= 0) {
+                val existing = existingList[matchIdx]
+                val merged = mergeEntryPreferringCleanAndWorkingMedia(existing, entry)
+                if (merged != existing) {
+                    val savedId = dao.upsertEntry(merged.toEntity())
+                    existingList[matchIdx] = merged.copy(id = savedId)
+                    repaired++
+                } else {
+                    skipped++
+                }
+                // Clean up any orphaned standalone Voice Memo stub that matches the newly linked audio
+                collectMatchingVoiceStubIds(existingList, merged, standaloneStubsToRemove)
+                continue
+            }
+
+            val savedId = dao.upsertEntry(entry.toEntity())
+            val savedEntry = entry.copy(id = savedId)
+            existingList.add(0, savedEntry)
+            collectMatchingVoiceStubIds(existingList, savedEntry, standaloneStubsToRemove)
             imported++
         }
-        if (imported > 0) {
+
+        // Remove superseded standalone voice-memo stubs without touching disk audio files
+        for (stubId in standaloneStubsToRemove) {
+            dao.deleteEntry(stubId)
+        }
+
+        if (imported > 0 || repaired > 0 || standaloneStubsToRemove.isNotEmpty()) {
             JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
         }
         ImportReport(
@@ -256,7 +329,656 @@ class JournalRepository(
             skippedDuplicates = skipped,
             sourceLabel = batch.sourceLabel,
             audioImported = batch.extractedAudioCount,
+            entriesRepaired = repaired,
         )
+    }
+
+    /**
+     * Checks whether an incoming loose audio file matches an existing journal entry's audio reference
+     * (e.g., when Light Dash uploads `LightJournal-Backup.json` first and `audio/` files moments later).
+     * If matched, writes the file into [audioDir], updates the matching entry(s), and returns true.
+     */
+    suspend fun attachIncomingAudioFile(originalFileName: String, bytes: ByteArray): Boolean =
+        withContext(Dispatchers.IO) {
+            val entries = dao.getAllEntriesDesc().map { it.toModel() }
+            val matching = entries.filter { e ->
+                e.audioFiles.any { ref -> JournalImportParser.mediaReferenceMatches(ref, originalFileName) }
+            }
+            if (matching.isEmpty()) return@withContext false
+
+            val savedName = JournalImportParser.writeOrReuseMediaBytes(
+                bytes = bytes,
+                originalFileName = originalFileName,
+                targetDir = audioDir,
+                fallbackPrefix = "memo",
+                defaultExt = originalFileName.substringAfterLast('.', "m4a"),
+            )
+            for (entry in matching) {
+                val updatedAudios = entry.audioFiles.map { ref ->
+                    if (JournalImportParser.mediaReferenceMatches(ref, originalFileName)) savedName else ref
+                }.distinct()
+                if (updatedAudios != entry.audioFiles) {
+                    dao.upsertEntry(entry.copy(audioFiles = updatedAudios).toEntity())
+                }
+            }
+            JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+            true
+        }
+
+    /**
+     * Checks whether an incoming loose photo file matches an existing journal entry's photo reference.
+     * If matched, writes the file into [photosDir], updates the matching entry(s), and returns true
+     * so it is NOT mistakenly queued for handwriting OCR.
+     */
+    suspend fun attachIncomingPhotoFile(originalFileName: String, bytes: ByteArray): Boolean =
+        withContext(Dispatchers.IO) {
+            val entries = dao.getAllEntriesDesc().map { it.toModel() }
+            val matching = entries.filter { e ->
+                e.photoFiles.any { ref -> JournalImportParser.mediaReferenceMatches(ref, originalFileName) }
+            }
+            if (matching.isEmpty()) return@withContext false
+
+            val savedName = JournalImportParser.writeOrReuseMediaBytes(
+                bytes = bytes,
+                originalFileName = originalFileName,
+                targetDir = photosDir,
+                fallbackPrefix = "photo",
+                defaultExt = originalFileName.substringAfterLast('.', "jpg"),
+            )
+            for (entry in matching) {
+                val updatedPhotos = entry.photoFiles.map { ref ->
+                    if (JournalImportParser.mediaReferenceMatches(ref, originalFileName)) savedName else ref
+                }.distinct()
+                if (updatedPhotos != entry.photoFiles) {
+                    dao.upsertEntry(entry.copy(photoFiles = updatedPhotos).toEntity())
+                }
+            }
+            JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+            true
+        }
+
+    /**
+     * 1-tap repair for messy or broken backup imports:
+     * 1. Removes `README.txt` backup-artifact entries.
+     * 2. Splits/removes giant combined `Journal.md` (`Light Journal Export`) entries safely.
+     * 3. Strips raw YAML frontmatter from `entries/` Markdown notes and restores real titles & metadata.
+     * 4. Relinks broken/missing voice memos & photos from disk, backup mirror, and orphaned
+     *    `Voice Memo Import` stub entries back onto their real journal entries.
+     * 5. Merges duplicate entries, keeping the cleanest & richest copy with all working media.
+     */
+    suspend fun repairAndCleanImportedJournal(): JournalRepairReport = withContext(Dispatchers.IO) {
+        val working = dao.getAllEntriesDesc().map { it.toModel() }.toMutableList()
+        val idsToDelete = mutableSetOf<Long>()
+        val modifiedIds = mutableSetOf<Long>()
+
+        var readmeRemoved = 0
+        var giantRemoved = 0
+        var frontmatterCleaned = 0
+        var voiceRelinked = 0
+        var photosRelinked = 0
+        var standaloneStubsRemoved = 0
+        var duplicatesMerged = 0
+
+        // Step 0: Recover any missing media files that still exist in shared/entries/{audio,photos}
+        val mirrorAudioDir = File(JournalUsbSync.entriesBackupDir(filesDir), "audio")
+        val mirrorPhotosDir = File(JournalUsbSync.entriesBackupDir(filesDir), "photos")
+
+        // Step 1: Remove README.txt junk entries
+        val iter1 = working.iterator()
+        while (iter1.hasNext()) {
+            val e = iter1.next()
+            if (isBackupReadmeEntry(e)) {
+                idsToDelete += e.id
+                iter1.remove()
+                readmeRemoved++
+            }
+        }
+
+        // Step 2: Handle giant combined `Journal.md` entries safely (split first so nothing is lost)
+        val newlySplitEntries = mutableListOf<JournalEntry>()
+        val iter2 = working.iterator()
+        while (iter2.hasNext()) {
+            val e = iter2.next()
+            if (isGiantCombinedExportEntry(e)) {
+                val mdPayload = if (e.body.trimStart().startsWith("# Light Journal Export")) {
+                    e.body
+                } else {
+                    "# Light Journal Export\n\n${e.body}"
+                }
+                newlySplitEntries += JournalImportParser.parseCombinedJournalMarkdown(
+                    rawMarkdown = mdPayload,
+                    existingPhotosDir = photosDir,
+                    existingAudioDir = audioDir,
+                )
+                idsToDelete += e.id
+                iter2.remove()
+                giantRemoved++
+            }
+        }
+
+        // Step 3: Clean raw YAML frontmatter notes (from old `entries/*.md` imports)
+        for (i in working.indices) {
+            val e = working[i]
+            if (hasRawYamlFrontmatter(e.body)) {
+                val reparsed = JournalImportParser.parseNoteFile(
+                    fileName = "${dateIsoOfEntry(e)}_${e.title}.md",
+                    rawText = e.body,
+                    existingPhotosDir = photosDir,
+                    existingAudioDir = audioDir,
+                )
+                val cleaned = e.copy(
+                    createdAtEpochMs = reparsed.createdAtEpochMs,
+                    year = reparsed.year,
+                    month = reparsed.month,
+                    dayOfMonth = reparsed.dayOfMonth,
+                    title = reparsed.title.ifBlank { e.title },
+                    body = reparsed.body,
+                    promptUsed = reparsed.promptUsed.ifBlank { e.promptUsed },
+                    mood = if (reparsed.mood != JournalMood.NONE) reparsed.mood else e.mood,
+                    tags = (e.tags + reparsed.tags).distinct(),
+                    locationName = reparsed.locationName.ifBlank { e.locationName },
+                    weatherSummary = reparsed.weatherSummary.ifBlank { e.weatherSummary },
+                    circumstances = reparsed.circumstances.ifBlank { e.circumstances },
+                    photoFiles = (e.photoFiles + reparsed.photoFiles).distinct(),
+                    audioFiles = (e.audioFiles + reparsed.audioFiles).distinct(),
+                    starred = e.starred || reparsed.starred,
+                )
+                if (cleaned != e) {
+                    working[i] = cleaned
+                    modifiedIds += cleaned.id
+                    frontmatterCleaned++
+                }
+            }
+        }
+
+        // Insert any split entries from giant `Journal.md` ONLY if no matching individual entry exists
+        for (split in newlySplitEntries) {
+            if (findMatchingEntryIndex(working, split) < 0) {
+                val newId = dao.upsertEntry(split.toEntity())
+                working += split.copy(id = newId)
+            }
+        }
+
+        // Step 4: Deduplicate & merge duplicate entries FIRST (keeping the richest copy!)
+        // so duplicates never compete for the same standalone voice memo stub during relinking.
+        val visited = BooleanArray(working.size)
+        val survivors = mutableListOf<JournalEntry>()
+
+        for (i in working.indices) {
+            if (visited[i]) continue
+            visited[i] = true
+            val group = mutableListOf(working[i])
+            for (j in i + 1 until working.size) {
+                if (visited[j]) continue
+                if (group.any { areDuplicateEntries(it, working[j]) }) {
+                    visited[j] = true
+                    group += working[j]
+                }
+            }
+            if (group.size == 1) {
+                survivors += group.first()
+            } else {
+                val sorted = group.sortedByDescending { scoreEntryRichness(it) }
+                var winner = sorted.first()
+                for (loser in sorted.drop(1)) {
+                    winner = mergeEntryPreferringCleanAndWorkingMedia(winner, loser)
+                    idsToDelete += loser.id
+                    duplicatesMerged++
+                }
+                modifiedIds += winner.id
+                survivors += winner
+            }
+        }
+
+        // Step 5: Relink broken/missing voice memos & photos onto the clean surviving journal entries
+        val consumedVoiceStubIds = mutableSetOf<Long>()
+        val standaloneVoiceEntries = survivors.filter { isStandaloneVoiceStub(it) && it.audioFiles.any { a -> getAudioFile(a).isFile } }
+
+        for (i in survivors.indices) {
+            val e = survivors[i]
+            if (e.id in consumedVoiceStubIds || isStandaloneVoiceStub(e)) continue
+            val entryDateIso = dateIsoOfEntry(e)
+
+            // 5a + 5b: Relink missing audio files
+            if (e.audioFiles.isNotEmpty()) {
+                var audioChanged = false
+                val fixedAudios = e.audioFiles.map { ref ->
+                    val direct = getAudioFile(ref)
+                    if (direct.isFile) {
+                        if (direct.name != ref) audioChanged = true
+                        direct.name
+                    } else {
+                        val diskMatch = JournalImportParser.findMatchingMediaFileOnDisk(ref, audioDir)
+                        if (diskMatch != null) {
+                            audioChanged = true
+                            voiceRelinked++
+                            diskMatch
+                        } else {
+                            val mirrorMatch = JournalImportParser.findMatchingMediaFileOnDisk(ref, mirrorAudioDir)
+                            if (mirrorMatch != null) {
+                                val src = File(mirrorAudioDir, mirrorMatch)
+                                val copied = JournalImportParser.writeOrReuseMediaBytes(
+                                    bytes = src.readBytes(),
+                                    originalFileName = mirrorMatch,
+                                    targetDir = audioDir,
+                                    fallbackPrefix = "memo",
+                                    defaultExt = mirrorMatch.substringAfterLast('.', "m4a"),
+                                )
+                                audioChanged = true
+                                voiceRelinked++
+                                copied
+                            } else {
+                                val stubMatch = standaloneVoiceEntries.firstOrNull { stub ->
+                                    stub.id !in consumedVoiceStubIds &&
+                                        JournalImportParser.standaloneVoiceTitleMatchesRef(
+                                            standaloneTitle = stub.title,
+                                            standaloneDateIso = dateIsoOfEntry(stub),
+                                            expectedRef = ref,
+                                        )
+                                }
+                                if (stubMatch != null) {
+                                    val playable = stubMatch.audioFiles.first { getAudioFile(it).isFile }
+                                    consumedVoiceStubIds += stubMatch.id
+                                    audioChanged = true
+                                    voiceRelinked++
+                                    getAudioFile(playable).name
+                                } else {
+                                    ref
+                                }
+                            }
+                        }
+                    }
+                }.distinct()
+
+                if (audioChanged) {
+                    survivors[i] = survivors[i].copy(audioFiles = fixedAudios)
+                    modifiedIds += survivors[i].id
+                }
+            }
+
+            // 5c: Relink missing photo files (from photosDir, backup mirror, or bogus OCR queue)
+            if (e.photoFiles.isNotEmpty()) {
+                var photoChanged = false
+                val pendingOcr = dao.getAllPendingTranscriptions().map { it.toModel() }
+                val fixedPhotos = e.photoFiles.map { ref ->
+                    val direct = getPhotoFile(ref)
+                    if (direct.isFile) {
+                        if (direct.name != ref) photoChanged = true
+                        direct.name
+                    } else {
+                        val diskMatch = JournalImportParser.findMatchingMediaFileOnDisk(ref, photosDir)
+                        if (diskMatch != null) {
+                            photoChanged = true
+                            photosRelinked++
+                            diskMatch
+                        } else {
+                            val mirrorMatch = JournalImportParser.findMatchingMediaFileOnDisk(ref, mirrorPhotosDir)
+                            if (mirrorMatch != null) {
+                                val src = File(mirrorPhotosDir, mirrorMatch)
+                                val copied = JournalImportParser.writeOrReuseMediaBytes(
+                                    bytes = src.readBytes(),
+                                    originalFileName = mirrorMatch,
+                                    targetDir = photosDir,
+                                    fallbackPrefix = "photo",
+                                    defaultExt = mirrorMatch.substringAfterLast('.', "jpg"),
+                                )
+                                photoChanged = true
+                                photosRelinked++
+                                copied
+                            } else {
+                                val ocrMatch = pendingOcr.firstOrNull { item ->
+                                    JournalImportParser.mediaReferenceMatches(ref, item.originalFileName) &&
+                                        getPhotoFile(item.photoFileName).isFile
+                                }
+                                if (ocrMatch != null) {
+                                    dao.deletePendingTranscription(ocrMatch.id)
+                                    photoChanged = true
+                                    photosRelinked++
+                                    getPhotoFile(ocrMatch.photoFileName).name
+                                } else {
+                                    ref
+                                }
+                            }
+                        }
+                    }
+                }.distinct()
+
+                if (photoChanged) {
+                    survivors[i] = survivors[i].copy(photoFiles = fixedPhotos)
+                    modifiedIds += survivors[i].id
+                }
+            }
+
+            // Extra pass: if a real entry on entryDateIso STILL has missing audioFiles, and it is the ONLY
+            // entry on that date with missing audio, and there are unconsumed standalone backup-named
+            // Voice Memo Import entries on that exact date, link them cleanly in order!
+            val stillMissing = survivors[i].audioFiles.filter { !getAudioFile(it).isFile }
+            if (stillMissing.isNotEmpty()) {
+                val otherEntriesOnDateWithMissingAudio = survivors.count { other ->
+                    other.id != survivors[i].id &&
+                        other.id !in consumedVoiceStubIds &&
+                        !isStandaloneVoiceStub(other) &&
+                        dateIsoOfEntry(other) == entryDateIso &&
+                        other.audioFiles.any { !getAudioFile(it).isFile }
+                }
+                if (otherEntriesOnDateWithMissingAudio == 0) {
+                    val dateStubs = standaloneVoiceEntries
+                        .filter { it.id !in consumedVoiceStubIds && dateIsoOfEntry(it) == entryDateIso }
+                        .sortedBy { it.title }
+                    if (dateStubs.isNotEmpty()) {
+                        val stubQueue = ArrayDeque(dateStubs)
+                        var updated = false
+                        val relinked = survivors[i].audioFiles.map { ref ->
+                            if (getAudioFile(ref).isFile) {
+                                ref
+                            } else if (stubQueue.isNotEmpty()) {
+                                val stub = stubQueue.removeFirst()
+                                consumedVoiceStubIds += stub.id
+                                updated = true
+                                voiceRelinked++
+                                getAudioFile(stub.audioFiles.first { getAudioFile(it).isFile }).name
+                            } else {
+                                ref
+                            }
+                        }.distinct()
+                        if (updated) {
+                            survivors[i] = survivors[i].copy(audioFiles = relinked)
+                            modifiedIds += survivors[i].id
+                        }
+                    }
+                }
+            }
+        }
+
+        // Remove consumed standalone voice stubs from survivors & schedule DB deletion
+        if (consumedVoiceStubIds.isNotEmpty()) {
+            survivors.removeAll { it.id in consumedVoiceStubIds }
+            idsToDelete += consumedVoiceStubIds
+            standaloneStubsRemoved += consumedVoiceStubIds.size
+        }
+
+        // Also remove any standalone Voice Memo Import stub whose audio file is ALREADY linked to a real entry
+        val linkedAudioFiles = survivors
+            .filter { !isStandaloneVoiceStub(it) }
+            .flatMap { it.audioFiles }
+            .map { it.substringAfterLast('/').lowercase(Locale.US) }
+            .toSet()
+        val iterStub = survivors.iterator()
+        while (iterStub.hasNext()) {
+            val e = iterStub.next()
+            if (isStandaloneVoiceStub(e) && e.audioFiles.isNotEmpty() &&
+                e.audioFiles.all { it.substringAfterLast('/').lowercase(Locale.US) in linkedAudioFiles }
+            ) {
+                idsToDelete += e.id
+                iterStub.remove()
+                standaloneStubsRemoved++
+            }
+        }
+
+        // Persist all updated winners and delete removed/merged rows (without deleting referenced media!)
+        for (entry in survivors) {
+            if (entry.id in modifiedIds) {
+                dao.upsertEntry(entry.toEntity())
+            }
+        }
+        for (delId in idsToDelete) {
+            dao.deleteEntry(delId)
+        }
+
+        // Count any audio references still missing on disk so the user knows whether a ZIP re-upload can restore more
+        val brokenAudioRemaining = survivors.sumOf { e ->
+            e.audioFiles.count { !getAudioFile(it).isFile }
+        }
+
+        if (readmeRemoved > 0 || giantRemoved > 0 || duplicatesMerged > 0 ||
+            voiceRelinked > 0 || photosRelinked > 0 || frontmatterCleaned > 0 || standaloneStubsRemoved > 0
+        ) {
+            JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
+        }
+
+        JournalRepairReport(
+            giantEntriesRemoved = giantRemoved,
+            readmeEntriesRemoved = readmeRemoved,
+            duplicatesMerged = duplicatesMerged,
+            voiceMemosRelinked = voiceRelinked,
+            photosRelinked = photosRelinked,
+            frontmatterCleaned = frontmatterCleaned,
+            standaloneVoiceStubsRemoved = standaloneStubsRemoved,
+            brokenAudioRemaining = brokenAudioRemaining,
+            finalEntryCount = survivors.size,
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Deduplication, Healing & Repair Helpers
+    // -------------------------------------------------------------------------
+
+    private fun isBackupReadmeEntry(entry: JournalEntry): Boolean {
+        if (JournalImportParser.isBackupReadmeFile(entry.title, entry.body)) return true
+        if (entry.title.startsWith("Light Journal — Complete Backup Archive", ignoreCase = true) ||
+            entry.title.startsWith("Light Journal - Complete Backup Archive", ignoreCase = true)
+        ) {
+            return true
+        }
+        if (entry.body.contains("LightJournal-Backup.json") && entry.body.contains("What's inside:")) {
+            return true
+        }
+        return false
+    }
+
+    private fun isGiantCombinedExportEntry(entry: JournalEntry): Boolean {
+        if (JournalImportParser.isCombinedJournalExportMarkdown(entry.body)) return true
+        if (entry.title.equals("Light Journal Export", ignoreCase = true) &&
+            entry.body.contains("## ") &&
+            (entry.body.contains("---") || entry.body.lines().count { it.startsWith("## ") } >= 1)
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun hasRawYamlFrontmatter(body: String): Boolean {
+        val trimmed = body.replace("\r\n", "\n").trimStart()
+        if (!trimmed.startsWith("---\n")) return false
+        val secondFence = trimmed.indexOf("\n---", startIndex = 4)
+        if (secondFence <= 4) return false
+        val header = trimmed.substring(4, secondFence)
+        return header.contains("date:") || header.contains("title:") || header.contains("source:")
+    }
+
+    private fun isStandaloneVoiceStub(entry: JournalEntry): Boolean {
+        val src = entry.sourceApp.lowercase(Locale.US)
+        val isVoiceSource = src.contains("voice memo") || src.contains("usb voice")
+        return isVoiceSource && entry.body.isBlank() && entry.audioFiles.size == 1 && entry.photoFiles.isEmpty()
+    }
+
+    private fun dateIsoOfEntry(entry: JournalEntry): String =
+        String.format(Locale.US, "%04d-%02d-%02d", entry.year, entry.month, entry.dayOfMonth)
+
+    private fun normalizeCompareText(raw: String): String =
+        raw.lowercase(Locale.US)
+            .replace(Regex("""!\[Photo \d+]\([^)]+\)"""), "")
+            .replace(Regex("""-\s*\[Voice Memo \d+]\([^)]+\)"""), "")
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
+
+    private fun areDuplicateEntries(a: JournalEntry, b: JournalEntry): Boolean {
+        if (a.externalId.isNotBlank() && a.externalId == b.externalId) return true
+        if (isStandaloneVoiceStub(a) != isStandaloneVoiceStub(b)) return false
+
+        val sameDay = a.year == b.year && a.month == b.month && a.dayOfMonth == b.dayOfMonth
+        val within24h = kotlin.math.abs(a.createdAtEpochMs - b.createdAtEpochMs) <= 86_400_000L
+
+        val titleA = normalizeCompareText(a.title)
+        val titleB = normalizeCompareText(b.title)
+        val bodyA = normalizeCompareText(a.body)
+        val bodyB = normalizeCompareText(b.body)
+
+        if (sameDay) {
+            if (bodyA.isNotBlank() && bodyA == bodyB) {
+                if (titleA.isBlank() || titleB.isBlank() || titleA == titleB) return true
+                if (bodyA.length >= 20) return true
+            }
+            if (titleA.isNotBlank() && titleA == titleB) {
+                if (bodyA == bodyB) return true
+                if (bodyA.isBlank() || bodyB.isBlank()) return true
+                val shorter = minOf(bodyA.length, bodyB.length)
+                val longer = maxOf(bodyA.length, bodyB.length)
+                if (shorter >= 20 && (bodyA.contains(bodyB) || bodyB.contains(bodyA)) && shorter * 10 >= longer * 7) {
+                    return true
+                }
+            }
+            // Also handle voice-only entries with empty body & same title on same day
+            if (bodyA.isBlank() && bodyB.isBlank() && titleA.isNotBlank() && titleA == titleB) {
+                return true
+            }
+        }
+
+        // Timezone ±1 day guard for identical long entries
+        if (within24h && bodyA.length >= 40 && bodyA == bodyB && (titleA == titleB || titleA.isBlank() || titleB.isBlank())) {
+            return true
+        }
+        return false
+    }
+
+    private fun findMatchingEntryIndex(list: List<JournalEntry>, candidate: JournalEntry): Int {
+        if (candidate.externalId.isNotBlank()) {
+            val byId = list.indexOfFirst { it.externalId.isNotBlank() && it.externalId == candidate.externalId }
+            if (byId >= 0) return byId
+        }
+        return list.indexOfFirst { areDuplicateEntries(it, candidate) }
+    }
+
+    private fun scoreEntryRichness(entry: JournalEntry): Int {
+        var score = 0
+        val src = entry.sourceApp.lowercase(Locale.US)
+        if (!src.contains("notes import") && !src.contains("markdown")) score += 100
+        if (!hasRawYamlFrontmatter(entry.body)) score += 35
+        score += entry.audioFiles.count { getAudioFile(it).isFile } * 45
+        score += entry.photoFiles.count { getPhotoFile(it).isFile } * 30
+        if (entry.title.isNotBlank() && !entry.title.matches(Regex("""^\d{4}\s+\d{2}\s+\d{2}.*"""))) score += 25
+        if (entry.mood != JournalMood.NONE) score += 10
+        if (entry.locationName.isNotBlank()) score += 10
+        if (entry.weatherSummary.isNotBlank()) score += 10
+        if (entry.promptUsed.isNotBlank()) score += 8
+        if (entry.circumstances.isNotBlank()) score += 8
+        if (entry.tags.isNotEmpty()) score += 10
+        if (entry.starred) score += 8
+        score += (entry.body.length.coerceAtMost(600) / 30)
+        return score
+    }
+
+    private fun mergeMediaLists(
+        primary: List<String>,
+        secondary: List<String>,
+        existsOnDisk: (String) -> Boolean,
+    ): List<String> {
+        val result = mutableListOf<String>()
+        val secondaryWorking = secondary.filter(existsOnDisk)
+
+        for (ref in primary) {
+            if (existsOnDisk(ref)) {
+                result += ref
+            } else {
+                // Heal broken ref with matching working file from secondary if available
+                val replacement = secondaryWorking.firstOrNull { cand ->
+                    JournalImportParser.mediaReferenceMatches(ref, cand)
+                }
+                result += replacement ?: ref
+            }
+        }
+        // Append any additional working media files from secondary not already represented
+        for (cand in secondaryWorking) {
+            val alreadyPresent = result.any { existing ->
+                existing.equals(cand, ignoreCase = true) ||
+                    JournalImportParser.mediaReferenceMatches(existing, cand)
+            }
+            if (!alreadyPresent) {
+                result += cand
+            }
+        }
+        // If result contains both a working file and a broken ref for the same slot/hash, drop the broken ref
+        val workingResult = result.filter(existsOnDisk)
+        return result.filter { ref ->
+            existsOnDisk(ref) || workingResult.none { w -> JournalImportParser.mediaReferenceMatches(ref, w) }
+        }.distinct()
+    }
+
+    private fun mergeEntryPreferringCleanAndWorkingMedia(
+        base: JournalEntry,
+        incoming: JournalEntry,
+    ): JournalEntry {
+        val baseHasYaml = hasRawYamlFrontmatter(base.body)
+        val incomingHasYaml = hasRawYamlFrontmatter(incoming.body)
+
+        val mergedTitle = when {
+            baseHasYaml && !incomingHasYaml && incoming.title.isNotBlank() -> incoming.title
+            base.title.isBlank() && incoming.title.isNotBlank() -> incoming.title
+            base.title.matches(Regex("""^\d{4}\s+\d{2}\s+\d{2}.*""")) && incoming.title.isNotBlank() &&
+                !incoming.title.matches(Regex("""^\d{4}\s+\d{2}\s+\d{2}.*""")) -> incoming.title
+            else -> base.title
+        }
+        val mergedBody = when {
+            baseHasYaml && !incomingHasYaml -> incoming.body
+            base.body.isBlank() && incoming.body.isNotBlank() -> incoming.body
+            else -> base.body
+        }
+        val mergedPhotos = mergeMediaLists(base.photoFiles, incoming.photoFiles) { getPhotoFile(it).isFile }
+        val mergedAudios = mergeMediaLists(base.audioFiles, incoming.audioFiles) { getAudioFile(it).isFile }
+        val mergedExternalId = when {
+            base.externalId.isBlank() -> incoming.externalId
+            base.externalId.startsWith("note_") && incoming.externalId.isNotBlank() && !incoming.externalId.startsWith("note_") ->
+                incoming.externalId
+            else -> base.externalId
+        }
+        val mergedSource = when {
+            base.sourceApp.equals("Notes Import", ignoreCase = true) &&
+                !incoming.sourceApp.equals("Notes Import", ignoreCase = true) -> incoming.sourceApp
+            else -> base.sourceApp
+        }
+
+        return base.copy(
+            externalId = mergedExternalId,
+            title = mergedTitle,
+            body = mergedBody,
+            promptUsed = base.promptUsed.ifBlank { incoming.promptUsed },
+            mood = if (base.mood != JournalMood.NONE) base.mood else incoming.mood,
+            tags = (base.tags + incoming.tags).distinct(),
+            locationName = base.locationName.ifBlank { incoming.locationName },
+            weatherSummary = base.weatherSummary.ifBlank { incoming.weatherSummary },
+            circumstances = base.circumstances.ifBlank { incoming.circumstances },
+            photoFiles = mergedPhotos,
+            audioFiles = mergedAudios,
+            starred = base.starred || incoming.starred,
+            sourceApp = mergedSource,
+        )
+    }
+
+    private fun collectMatchingVoiceStubIds(
+        allEntries: List<JournalEntry>,
+        realEntry: JournalEntry,
+        outStubIds: MutableSet<Long>,
+    ) {
+        if (isStandaloneVoiceStub(realEntry) || realEntry.audioFiles.isEmpty()) return
+        val workingAudios = realEntry.audioFiles.filter { getAudioFile(it).isFile }
+        if (workingAudios.isEmpty()) return
+
+        for (candidate in allEntries) {
+            if (candidate.id == realEntry.id || candidate.id in outStubIds) continue
+            if (!isStandaloneVoiceStub(candidate)) continue
+            val stubAudio = candidate.audioFiles.firstOrNull() ?: continue
+            val matches = workingAudios.any { wa ->
+                JournalImportParser.mediaReferenceMatches(wa, stubAudio) ||
+                    JournalImportParser.standaloneVoiceTitleMatchesRef(
+                        standaloneTitle = candidate.title,
+                        standaloneDateIso = dateIsoOfEntry(candidate),
+                        expectedRef = wa,
+                    )
+            }
+            if (matches) {
+                outStubIds += candidate.id
+            }
+        }
     }
 
     suspend fun createPhysicalJournalEntry(
@@ -281,7 +1003,7 @@ class JournalRepository(
             tags = listOf("physical-journal"),
             sourceApp = "Physical Journal",
         )
-        val id = database.journalDao().upsertEntry(entry.toEntity())
+        val id = dao.upsertEntry(entry.toEntity())
         JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
         id
     }
@@ -309,7 +1031,7 @@ class JournalRepository(
             tags = listOf("voice-memo"),
             sourceApp = sourceApp,
         )
-        val id = database.journalDao().upsertEntry(entry.toEntity())
+        val id = dao.upsertEntry(entry.toEntity())
         JournalUsbSync.syncSharedBackupMirror(this@JournalRepository)
         id
     }
@@ -322,7 +1044,7 @@ class JournalRepository(
         withContext(Dispatchers.IO) {
             val now = Calendar.getInstance()
             val iso = dateIsoOf(now)
-            database.journalDao().insertWellnessSession(
+            dao.insertWellnessSession(
                 WellnessSessionEntity(
                     completedAtEpochMs = now.timeInMillis,
                     dateIso = iso,
@@ -335,12 +1057,12 @@ class JournalRepository(
 
     suspend fun hasWellnessSessionToday(now: Calendar = Calendar.getInstance()): Boolean =
         withContext(Dispatchers.IO) {
-            database.journalDao().countWellnessSessionsOnDate(dateIsoOf(now)) > 0
+            dao.countWellnessSessionsOnDate(dateIsoOf(now)) > 0
         }
 
     suspend fun getStats(): JournalStats = withContext(Dispatchers.IO) {
-        val entries = database.journalDao().getAllEntriesDesc()
-        val sessions = database.journalDao().getAllWellnessSessions()
+        val entries = dao.getAllEntriesDesc()
+        val sessions = dao.getAllWellnessSessions()
 
         val uniqueDays = entries.map { e ->
             dayKey(e.year, e.month, e.dayOfMonth)
@@ -366,19 +1088,19 @@ class JournalRepository(
     // -------------------------------------------------------------------------
 
     suspend fun getAllPendingTranscriptions(): List<PendingTranscription> = withContext(Dispatchers.IO) {
-        database.journalDao().getAllPendingTranscriptions().map { it.toModel() }
+        dao.getAllPendingTranscriptions().map { it.toModel() }
     }
 
     suspend fun getPendingTranscriptionById(id: Long): PendingTranscription? = withContext(Dispatchers.IO) {
-        database.journalDao().getPendingTranscriptionById(id)?.toModel()
+        dao.getPendingTranscriptionById(id)?.toModel()
     }
 
     suspend fun savePendingTranscription(item: PendingTranscription): Long = withContext(Dispatchers.IO) {
-        database.journalDao().upsertPendingTranscription(item.toEntity())
+        dao.upsertPendingTranscription(item.toEntity())
     }
 
     suspend fun confirmPendingTranscription(id: Long): Long? = withContext(Dispatchers.IO) {
-        val entity = database.journalDao().getPendingTranscriptionById(id) ?: return@withContext null
+        val entity = dao.getPendingTranscriptionById(id) ?: return@withContext null
         val item = entity.toModel()
         val settings = getSettings()
         val entryId = createPhysicalJournalEntry(
@@ -391,12 +1113,12 @@ class JournalRepository(
             location = settings.defaultCity,
             photoFileNames = listOf(item.photoFileName),
         )
-        database.journalDao().deletePendingTranscription(id)
+        dao.deletePendingTranscription(id)
         entryId
     }
 
     suspend fun confirmAllReadyTranscriptions(): Int = withContext(Dispatchers.IO) {
-        val ready = database.journalDao().getAllPendingTranscriptions()
+        val ready = dao.getAllPendingTranscriptions()
             .map { it.toModel() }
             .filter { it.status == PendingTranscriptionStatus.READY }
         val settings = getSettings()
@@ -412,15 +1134,15 @@ class JournalRepository(
                 location = settings.defaultCity,
                 photoFileNames = listOf(item.photoFileName),
             )
-            database.journalDao().deletePendingTranscription(item.id)
+            dao.deletePendingTranscription(item.id)
             confirmed++
         }
         confirmed
     }
 
     suspend fun discardPendingTranscription(id: Long) = withContext(Dispatchers.IO) {
-        val existing = database.journalDao().getPendingTranscriptionById(id)
-        database.journalDao().deletePendingTranscription(id)
+        val existing = dao.getPendingTranscriptionById(id)
+        dao.deletePendingTranscription(id)
         existing?.photoFileName?.takeIf { it.isNotBlank() }?.let { rel ->
             runCatching { File(photosDir, rel).delete() }
         }

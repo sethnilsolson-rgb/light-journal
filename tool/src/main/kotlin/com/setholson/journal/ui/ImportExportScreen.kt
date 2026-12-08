@@ -95,6 +95,12 @@ class ImportExportViewModel(
     private val _isGitHubSyncing = MutableStateFlow(false)
     val isGitHubSyncing: StateFlow<Boolean> = _isGitHubSyncing.asStateFlow()
 
+    private val _isRepairing = MutableStateFlow(false)
+    val isRepairing: StateFlow<Boolean> = _isRepairing.asStateFlow()
+
+    private val _repairSummary = MutableStateFlow<String?>(null)
+    val repairSummary: StateFlow<String?> = _repairSummary.asStateFlow()
+
     val pendingTranscriptions: StateFlow<List<PendingTranscription>> = PhotoTranscriptionQueue.items
     val isQueueProcessing: StateFlow<Boolean> = PhotoTranscriptionQueue.isProcessing
 
@@ -120,6 +126,7 @@ class ImportExportViewModel(
             if (usb.anythingImported) {
                 val parts = buildList {
                     if (usb.entriesImported > 0) add("${usb.entriesImported} entries")
+                    if (usb.entriesRepaired > 0) add("${usb.entriesRepaired} relinked")
                     if (usb.photosQueuedForOcr > 0) add("${usb.photosQueuedForOcr} OCR photo(s)")
                 }.joinToString(", ")
                 if (parts.isNotEmpty()) {
@@ -130,6 +137,26 @@ class ImportExportViewModel(
             _settings.value = currentSettings
             _hasTranscriptionKey.value = TranscriptionService.isConfigured(currentSettings)
             _backupSummary.value = repository.getBackupSummary()
+        }
+    }
+
+    fun repairAndCleanJournal() {
+        if (_isRepairing.value) return
+        viewModelScope.launch {
+            _isRepairing.value = true
+            _status.value = "Cleaning up duplicates & relinking voice memos…"
+            runCatching {
+                JournalUsbSync.processUsbImportFolder(repository)
+                repository.repairAndCleanImportedJournal()
+            }.onSuccess { report ->
+                val line = report.toSummaryLine()
+                _repairSummary.value = line
+                _status.value = line
+                _backupSummary.value = repository.getBackupSummary()
+            }.onFailure { err ->
+                _status.value = "Repair failed: ${err.message ?: "Unknown error"}"
+            }
+            _isRepairing.value = false
         }
     }
 
@@ -354,6 +381,8 @@ class ImportExportScreen(
         val backupSummary by viewModel.backupSummary.collectAsState()
         val settings by viewModel.settings.collectAsState()
         val isGitHubSyncing by viewModel.isGitHubSyncing.collectAsState()
+        val isRepairing by viewModel.isRepairing.collectAsState()
+        val repairSummary by viewModel.repairSummary.collectAsState()
         val pendingTranscriptions by viewModel.pendingTranscriptions.collectAsState()
         val isQueueProcessing by viewModel.isQueueProcessing.collectAsState()
 
@@ -671,10 +700,47 @@ class ImportExportScreen(
                                 .padding(10.dp),
                         ) {
                             LightText(
-                                text = "Plug into your computer and open the Light Dashboard: drop Day One ZIPs, notes, voice memos, or journal photos into Import, browse Journal Backup, or click Create Backup ZIP.",
+                                text = "Plug into your computer and open the Light Dashboard: drop a backup .zip OR unzipped backup folder into Import, browse Journal Backup, or click Create Backup ZIP.",
                                 variant = LightTextVariant.Detail,
                                 lighten = true,
                             )
+                        }
+
+                        LightText(
+                            text = "REPAIR & CLEAN UP IMPORTS",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = sidePad, bottom = 14.dp)
+                                .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                .padding(12.dp),
+                        ) {
+                            LightText(
+                                text = repairSummary ?: "Removes duplicate imports, splits any giant combined export entry, and relinks voice memos & photos to their proper entries.",
+                                variant = LightTextVariant.Detail,
+                                lighten = repairSummary == null,
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(content, RoundedCornerShape(5.dp))
+                                    .lightClickable { viewModel.repairAndCleanJournal() }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (isRepairing) "Repairing…" else "Clean Up & Repair Journal",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = bg,
+                                )
+                            }
                         }
 
                         Spacer(modifier = Modifier.height(16.dp))

@@ -1,6 +1,7 @@
 package com.setholson.journal
 
 import com.setholson.journal.data.JOURNAL_EXPORT_JOB_KEY
+import com.setholson.journal.data.JOURNAL_REPAIR_JOB_KEY
 import com.setholson.journal.data.JournalEntryPoint
 import com.setholson.journal.data.JournalUsbSync
 import com.setholson.journal.ui.COMMON_MEDITATION_PRESETS
@@ -53,6 +54,7 @@ class WellnessAndUsbTest {
         assertTrue(browsers.any { it.path == "entries" })
         assertTrue(leaves.any { (it.spec as? FileBrowserSpec)?.path == "entries" && it.canBeBackedUp })
         assertTrue(jobs.any { it.path == JOURNAL_EXPORT_JOB_KEY })
+        assertTrue(jobs.any { it.path == JOURNAL_REPAIR_JOB_KEY })
     }
 
     @Test

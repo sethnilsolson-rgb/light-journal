@@ -116,12 +116,206 @@ object JournalImportParser {
 
     private val dayOneMomentRegex = Regex("""!\[[^\]]*]\(dayone-moment://[^)]+\)\s*""")
     private val isoDatePrefixRegex = Regex("""(\d{4})[-_/](\d{1,2})[-_/](\d{1,2})""")
+    private val datedBackupMediaRegex = Regex("""^\d{4}-\d{2}-\d{2}_\d{2}_[0-9a-fA-F]{4,8}(?:_\d+)?\.[a-zA-Z0-9]+$""")
+    private val internalMediaRegex = Regex("""^(?:memo|photo|imp_audio|imp)_[\w.-]+\.[a-zA-Z0-9]+$""", RegexOption.IGNORE_CASE)
+    private val mdPhotoLinkRegex = Regex("""^!\[Photo \d+]\(([^)]+)\)$""")
+    private val mdAudioLinkRegex = Regex("""^-\s*\[Voice Memo \d+]\(([^)]+)\)$""")
+    private val prettyExportDateRegex = Regex("""^[A-Z][a-z]+,\s+[A-Z][a-z]+\s+\d{1,2},\s+\d{4}\s+at\s+\d{1,2}:\d{2}\s+[AP]M$""")
 
     private val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "wav", "aac", "ogg", "opus", "3gp", "flac")
+    private val PHOTO_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
 
     fun isAudioFileName(fileName: String): Boolean {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
         return ext in AUDIO_EXTENSIONS
+    }
+
+    fun isPhotoFileName(fileName: String): Boolean {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        return ext in PHOTO_EXTENSIONS
+    }
+
+    /**
+     * Detects Light Journal's generated `README.txt` backup artifact so it is never imported as an entry.
+     */
+    fun isBackupReadmeFile(fileName: String, content: String): Boolean {
+        val cleanName = fileName.substringAfterLast('/').trim()
+        if (cleanName.equals("README.txt", ignoreCase = true) || cleanName.equals("README.md", ignoreCase = true)) {
+            if (content.contains("Light Journal", ignoreCase = true) && content.contains("Backup", ignoreCase = true)) {
+                return true
+            }
+            if (cleanName.equals("README.txt", ignoreCase = true)) return true
+        }
+        val head = content.trimStart().take(120)
+        return head.startsWith("Light Journal — Complete Backup Archive", ignoreCase = true) ||
+            head.startsWith("Light Journal - Complete Backup Archive", ignoreCase = true)
+    }
+
+    /**
+     * Detects the combined `Journal.md` book exported by Light Journal (`# Light Journal Export`).
+     */
+    fun isCombinedJournalExportMarkdown(content: String): Boolean {
+        val trimmed = content.trimStart()
+        if (!trimmed.startsWith("# Light Journal Export")) return false
+        return trimmed.contains("\n## ")
+    }
+
+    /**
+     * Returns true if [fileName] looks like a media file exported by Light Journal
+     * (`2026-11-26_01_a1b2c3.m4a`, `memo_17326...m4a`, `photo_17326...jpg`, `imp_audio_...`).
+     */
+    fun isBackupMediaFileName(fileName: String): Boolean {
+        val base = fileName.substringAfterLast('/').trim()
+        return datedBackupMediaRegex.matches(base) || internalMediaRegex.matches(base)
+    }
+
+    /**
+     * Sanitizes an archive media filename into a safe flat filename for `photosDir` or `audioDir`.
+     */
+    fun sanitizeMediaBaseName(fileName: String, fallbackPrefix: String, defaultExt: String): String {
+        val raw = fileName.substringAfterLast('/').trim()
+        val ext = raw.substringAfterLast('.', defaultExt).lowercase(Locale.US)
+            .filter { it.isLetterOrDigit() }.ifBlank { defaultExt }
+        val stem = raw.substringBeforeLast('.')
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .trim('_', '.')
+            .take(48)
+            .ifBlank { "${fallbackPrefix}_${UUID.randomUUID().toString().take(8)}" }
+        return "$stem.$ext"
+    }
+
+    /**
+     * Writes [bytes] into [targetDir] using a clean deterministic filename when possible,
+     * reusing an existing identical file if already present on disk to avoid duplicate bloat.
+     */
+    fun writeOrReuseMediaBytes(
+        bytes: ByteArray,
+        originalFileName: String,
+        targetDir: File,
+        fallbackPrefix: String,
+        defaultExt: String,
+    ): String {
+        if (!targetDir.exists()) targetDir.mkdirs()
+        val cleanName = sanitizeMediaBaseName(originalFileName, fallbackPrefix, defaultExt)
+        val directFile = File(targetDir, cleanName)
+        if (directFile.isFile) {
+            if (directFile.length() == bytes.size.toLong() && directFile.readBytes().contentEquals(bytes)) {
+                return cleanName
+            }
+            val stem = cleanName.substringBeforeLast('.')
+            val ext = cleanName.substringAfterLast('.', defaultExt)
+            val uniqueName = "${stem.take(36)}_${UUID.randomUUID().toString().take(6)}.$ext"
+            FileOutputStream(File(targetDir, uniqueName)).use { it.write(bytes) }
+            return uniqueName
+        }
+        FileOutputStream(directFile).use { it.write(bytes) }
+        return cleanName
+    }
+
+    /**
+     * Returns true if [candidateName] on disk (or incoming) corresponds to [expectedRef] from a backup.
+     */
+    fun mediaReferenceMatches(expectedRef: String, candidateName: String): Boolean {
+        val expBase = expectedRef.trim().substringAfterLast('/').lowercase(Locale.US)
+        val candBase = candidateName.trim().substringAfterLast('/').lowercase(Locale.US)
+        if (expBase.isBlank() || candBase.isBlank()) return false
+        if (expBase == candBase) return true
+        val expStem = expBase.substringBeforeLast('.')
+        val candStem = candBase.substringBeforeLast('.')
+        if (expStem == candStem) return true
+        // Match ZIP-renamed files like imp_audio_2026-11-26_01_a1b2c3_xyz123.m4a
+        if (candStem.startsWith("imp_audio_$expStem") || candStem.startsWith("imp_$expStem")) return true
+        if (expStem.startsWith("imp_audio_$candStem") || expStem.startsWith("imp_$candStem")) return true
+        // Match dated backup name 2026-11-26_01_a1b2c3 against another variant carrying same date + hash
+        val expHash = extractBackupMediaHash(expStem)
+        val candHash = extractBackupMediaHash(candStem)
+        if (expHash != null && candHash != null && expHash == candHash) {
+            val expDate = isoDatePrefixRegex.find(expStem)?.value
+            val candDate = isoDatePrefixRegex.find(candStem)?.value
+            if (expDate == null || candDate == null || expDate == candDate) return true
+        }
+        return false
+    }
+
+    /**
+     * Matches an orphaned `Voice Memo Import` entry's auto-generated title (e.g. `"01 a1b2c3"` or
+     * `"2026 11 26 01 a1b2c3"` or `"memo 17326... a1b2c3"`) against a missing [expectedRef]
+     * (e.g. `"2026-11-26_01_a1b2c3.m4a"` or `"memo_17326..._a1b2c3.m4a"`).
+     */
+    fun standaloneVoiceTitleMatchesRef(
+        standaloneTitle: String,
+        standaloneDateIso: String,
+        expectedRef: String,
+    ): Boolean {
+        val expBase = expectedRef.trim().substringAfterLast('/').lowercase(Locale.US)
+        val expStem = expBase.substringBeforeLast('.')
+        if (expStem.isBlank()) return false
+        val normTitle = standaloneTitle.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
+        if (normTitle.isBlank()) return false
+
+        // Exact match with how parseStandaloneAudioEntry builds titles from filenames:
+        // originalFileName.substringBeforeLast('.').replace(isoDatePrefixRegex, "").replace('_', ' ').replace('-', ' ').trim()
+        val derivedTitleFromRef = expStem
+            .replace(isoDatePrefixRegex, "")
+            .replace('_', ' ')
+            .replace('-', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val fullStemAsTitle = expStem
+            .replace('_', ' ')
+            .replace('-', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val expDate = isoDatePrefixRegex.find(expStem)?.let { m ->
+            String.format(
+                Locale.US,
+                "%04d-%02d-%02d",
+                m.groupValues[1].toIntOrNull() ?: 0,
+                m.groupValues[2].toIntOrNull() ?: 0,
+                m.groupValues[3].toIntOrNull() ?: 0,
+            )
+        }
+        if (normTitle == fullStemAsTitle) return true
+        if (derivedTitleFromRef.isNotBlank() && normTitle == derivedTitleFromRef) {
+            if (expDate == null || standaloneDateIso.isBlank() || expDate == standaloneDateIso) {
+                return true
+            }
+        }
+        // Fallback: same date + exact 6-char backup hash token present in title
+        val expHash = extractBackupMediaHash(expStem)
+        if (expHash != null && expHash.length >= 5) {
+            val titleTokens = normTitle.split(' ').toSet()
+            if (expHash in titleTokens && (expDate == null || standaloneDateIso.isBlank() || expDate == standaloneDateIso)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun extractBackupMediaHash(stemLower: String): String? {
+        // e.g. 2026-11-26_01_a1b2c3 or 2026-11-26_01_a1b2c3_2 or memo_1732600000000_a1b2c3
+        val parts = stemLower.split('_').filter { it.isNotBlank() }
+        if (parts.size >= 3) {
+            val candidate = parts.last().let { last ->
+                if (last.all { it.isDigit() } && last.length <= 2 && parts.size >= 4) parts[parts.size - 2] else last
+            }
+            if (candidate.length in 5..8 && candidate.all { it in '0'..'9' || it in 'a'..'f' }) {
+                return candidate
+            }
+        }
+        return null
+    }
+
+    fun findMatchingMediaFileOnDisk(expectedRef: String, mediaDir: File?): String? {
+        if (mediaDir == null || !mediaDir.isDirectory) return null
+        val cleaned = expectedRef.trim().substringAfterLast('/')
+        if (cleaned.isBlank()) return null
+        val direct = File(mediaDir, cleaned)
+        if (direct.isFile) return cleaned
+        val existingFiles = mediaDir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") }.orEmpty()
+        return existingFiles.firstOrNull { f -> mediaReferenceMatches(cleaned, f.name) }?.name
     }
 
     fun parseDayOneJson(
@@ -129,6 +323,8 @@ object JournalImportParser {
         availablePhotoMap: Map<String, String> = emptyMap(),
         useCelsius: Boolean = false,
         availableAudioMap: Map<String, String> = emptyMap(),
+        existingPhotosDir: File? = null,
+        existingAudioDir: File? = null,
     ): ParsedImportBatch {
         if (rawJson.contains("\"formatVersion\"") && rawJson.contains("\"body\"")) {
             val backup = runCatching { json.decodeFromString<LightJournalBackupDto>(rawJson) }.getOrNull()
@@ -136,10 +332,10 @@ object JournalImportParser {
                 val mapped = backup.entries.map { dto ->
                     val cal = calendarFromEpoch(dto.createdAtEpochMs)
                     val resolvedPhotos = dto.photoFiles.mapNotNull { ref ->
-                        resolveExtractedMedia(ref, availablePhotoMap)
+                        resolveExtractedMedia(ref, availablePhotoMap, existingPhotosDir)
                     }.distinct()
                     val resolvedAudios = dto.audioFiles.mapNotNull { ref ->
-                        resolveExtractedMedia(ref, availableAudioMap)
+                        resolveExtractedMedia(ref, availableAudioMap, existingAudioDir)
                     }.distinct()
                     JournalEntry(
                         externalId = dto.externalId.ifBlank { "lj_${dto.createdAtEpochMs}" },
@@ -237,7 +433,8 @@ object JournalImportParser {
     }
 
     /**
-     * Imports a Day One .zip export (with photos/ and audios/) or ZIP containing .json/.md/.txt/audio.
+     * Imports a Day One .zip export (with photos/ and audios/) or Light Journal Full Backup ZIP
+     * or ZIP containing .json/.md/.txt/audio.
      */
     fun parseZipExport(
         zipBytes: ByteArray,
@@ -263,23 +460,32 @@ object JournalImportParser {
                     val lower = entryName.lowercase(Locale.US)
                     if (entryName.isNotBlank() && !entryName.startsWith(".") && !fullPath.contains("__MACOSX")) {
                         when {
-                            lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
-                                lower.endsWith(".png") || lower.endsWith(".webp") -> {
+                            isPhotoFileName(lower) -> {
+                                val bytes = zis.readBytes()
                                 val baseKey = entryName.substringBeforeLast('.').lowercase(Locale.US)
                                 val ext = entryName.substringAfterLast('.', "jpg").lowercase(Locale.US)
-                                val destName = "imp_${baseKey.take(24)}_${UUID.randomUUID().toString().take(6)}.$ext"
-                                val destFile = File(photosDir, destName)
-                                FileOutputStream(destFile).use { fos -> zis.copyTo(fos) }
+                                val destName = writeOrReuseMediaBytes(
+                                    bytes = bytes,
+                                    originalFileName = entryName,
+                                    targetDir = photosDir,
+                                    fallbackPrefix = "imp",
+                                    defaultExt = ext,
+                                )
                                 extractedPhotoMap[baseKey] = destName
                                 extractedPhotoMap[lower] = destName
                                 extractedPhotoMap[fullPath.lowercase(Locale.US)] = destName
                             }
                             audioDir != null && isAudioFileName(lower) -> {
+                                val bytes = zis.readBytes()
                                 val baseKey = entryName.substringBeforeLast('.').lowercase(Locale.US)
                                 val ext = entryName.substringAfterLast('.', "m4a").lowercase(Locale.US)
-                                val destName = "imp_audio_${baseKey.take(20)}_${UUID.randomUUID().toString().take(6)}.$ext"
-                                val destFile = File(audioDir, destName)
-                                FileOutputStream(destFile).use { fos -> zis.copyTo(fos) }
+                                val destName = writeOrReuseMediaBytes(
+                                    bytes = bytes,
+                                    originalFileName = entryName,
+                                    targetDir = audioDir,
+                                    fallbackPrefix = "imp_audio",
+                                    defaultExt = ext,
+                                )
                                 extractedAudioMap[baseKey] = destName
                                 extractedAudioMap[lower] = destName
                                 extractedAudioMap[fullPath.lowercase(Locale.US)] = destName
@@ -289,7 +495,7 @@ object JournalImportParser {
                                 jsonPayloads += zis.readBytes().toString(Charsets.UTF_8)
                             }
                             lower.endsWith(".md") || lower.endsWith(".txt") -> {
-                                textNotes += entryName to zis.readBytes().toString(Charsets.UTF_8)
+                                textNotes += fullPath to zis.readBytes().toString(Charsets.UTF_8)
                             }
                         }
                     }
@@ -303,7 +509,14 @@ object JournalImportParser {
         var isLightJournalBackupZip = false
         jsonPayloads.forEach { raw ->
             runCatching {
-                val parsed = parseDayOneJson(raw, extractedPhotoMap, useCelsius, extractedAudioMap)
+                val parsed = parseDayOneJson(
+                    rawJson = raw,
+                    availablePhotoMap = extractedPhotoMap,
+                    useCelsius = useCelsius,
+                    availableAudioMap = extractedAudioMap,
+                    existingPhotosDir = photosDir,
+                    existingAudioDir = audioDir,
+                )
                 if (parsed.sourceLabel == "Light Journal Backup") {
                     isLightJournalBackupZip = true
                 }
@@ -313,16 +526,36 @@ object JournalImportParser {
         // When importing a Light Journal Full Backup ZIP, LightJournal-Backup.json is the
         // authoritative structured source; skip the human-readable Markdown & README mirrors.
         if (!isLightJournalBackupZip) {
-            textNotes.forEach { (name, text) ->
-                if (!name.equals("README.txt", ignoreCase = true)) {
-                    allEntries += parseNoteFile(name, text)
+            textNotes.forEach { (path, text) ->
+                val name = path.substringAfterLast('/')
+                if (isBackupReadmeFile(name, text)) return@forEach
+                if (isCombinedJournalExportMarkdown(text)) {
+                    allEntries += parseCombinedJournalMarkdown(
+                        rawMarkdown = text,
+                        availablePhotoMap = extractedPhotoMap,
+                        availableAudioMap = extractedAudioMap,
+                        existingPhotosDir = photosDir,
+                        existingAudioDir = audioDir,
+                    )
+                } else {
+                    allEntries += parseNoteFile(
+                        fileName = name,
+                        rawText = text,
+                        availablePhotoMap = extractedPhotoMap,
+                        availableAudioMap = extractedAudioMap,
+                        existingPhotosDir = photosDir,
+                        existingAudioDir = audioDir,
+                    )
                 }
             }
         }
-        // If ZIP contained standalone voice memos (no JSON linking them), create entries for them
+        // If ZIP contained standalone voice memos (no JSON or markdown linking them), create entries for them
+        val referencedAudios = allEntries.flatMap { it.audioFiles }.toSet()
         if (jsonPayloads.isEmpty() && standaloneAudios.isNotEmpty()) {
             standaloneAudios.forEach { (origName, savedName) ->
-                allEntries += parseStandaloneAudioEntry(origName, savedName)
+                if (savedName !in referencedAudios) {
+                    allEntries += parseStandaloneAudioEntry(origName, savedName)
+                }
             }
         }
 
@@ -340,16 +573,24 @@ object JournalImportParser {
         )
     }
 
-    private fun resolveExtractedMedia(ref: String, extractedMap: Map<String, String>): String? {
+    private fun resolveExtractedMedia(
+        ref: String,
+        extractedMap: Map<String, String>,
+        existingMediaDir: File? = null,
+    ): String? {
         val cleaned = ref.trim()
         if (cleaned.isEmpty()) return null
-        if (extractedMap.isEmpty()) return cleaned.substringAfterLast('/')
-        val lowerFull = cleaned.lowercase(Locale.US)
-        val lowerName = cleaned.substringAfterLast('/').lowercase(Locale.US)
+        val normalized = cleaned.removePrefix("../").removePrefix("./")
+        val lowerFull = normalized.lowercase(Locale.US)
+        val lowerName = normalized.substringAfterLast('/').lowercase(Locale.US)
         val lowerBase = lowerName.substringBeforeLast('.')
-        return extractedMap[lowerFull]
-            ?: extractedMap[lowerName]
-            ?: extractedMap[lowerBase]
+        if (extractedMap.isNotEmpty()) {
+            extractedMap[lowerFull]?.let { return it }
+            extractedMap[lowerName]?.let { return it }
+            extractedMap[lowerBase]?.let { return it }
+        }
+        findMatchingMediaFileOnDisk(normalized, existingMediaDir)?.let { return it }
+        return normalized.substringAfterLast('/')
     }
 
     fun parseStandaloneAudioEntry(originalFileName: String, savedFileName: String): JournalEntry {
@@ -360,6 +601,7 @@ object JournalImportParser {
             .replace(isoDatePrefixRegex, "")
             .replace('_', ' ')
             .replace('-', ' ')
+            .replace(Regex("\\s+"), " ")
             .trim()
             .ifBlank { "Voice Memo" }
         val stableHash = (originalFileName + "|" + detectedEpoch).hashCode()
@@ -378,20 +620,184 @@ object JournalImportParser {
     }
 
     /**
-     * Parses a single Markdown (.md) or Plain Text (.txt) note from Apple Notes, Obsidian, etc.
+     * Splits a combined `Journal.md` (`# Light Journal Export`) back into individual entries
+     * so it never imports as one giant monolithic entry.
      */
-    fun parseNoteFile(fileName: String, rawText: String): JournalEntry {
-        val cleaned = rawText.trim()
+    fun parseCombinedJournalMarkdown(
+        rawMarkdown: String,
+        availablePhotoMap: Map<String, String> = emptyMap(),
+        availableAudioMap: Map<String, String> = emptyMap(),
+        existingPhotosDir: File? = null,
+        existingAudioDir: File? = null,
+    ): List<JournalEntry> {
+        val normalized = rawMarkdown.replace("\r\n", "\n")
+        val withoutHeader = normalized
+            .removePrefix("# Light Journal Export")
+            .trim()
+        if (withoutHeader.isBlank()) return emptyList()
+
+        // Split sections by horizontal rule `---` lines or top-level `## ` date headers
+        val rawSections = mutableListOf<String>()
+        val current = mutableListOf<String>()
+        for (line in withoutHeader.lines()) {
+            if (line.trim() == "---") {
+                val block = current.joinToString("\n").trim()
+                if (block.isNotBlank()) rawSections += block
+                current.clear()
+            } else {
+                current += line
+            }
+        }
+        val tail = current.joinToString("\n").trim()
+        if (tail.isNotBlank()) rawSections += tail
+
+        val prettyFmt = SimpleDateFormat("EEEE, MMMM d, yyyy 'at' h:mm a", Locale.US)
+        val results = mutableListOf<JournalEntry>()
+
+        for ((index, section) in rawSections.withIndex()) {
+            val lines = section.lines().toMutableList()
+            while (lines.isNotEmpty() && lines.first().isBlank()) lines.removeAt(0)
+            if (lines.isEmpty()) continue
+
+            var epochMs: Long? = null
+            if (lines.first().startsWith("## ")) {
+                val dateHeading = lines.removeAt(0).removePrefix("## ").trim()
+                epochMs = runCatching { prettyFmt.parse(dateHeading)?.time }.getOrNull()
+                    ?: extractDateFromText(dateHeading)
+            }
+
+            var title = ""
+            if (lines.isNotEmpty() && lines.first().startsWith("### ")) {
+                title = lines.removeAt(0).removePrefix("### ").trim()
+            }
+
+            var location = ""
+            var weather = ""
+            var mood = JournalMood.NONE
+            var circumstances = ""
+            var starred = false
+            var promptUsed = ""
+            val tags = mutableListOf<String>()
+            val photos = mutableListOf<String>()
+            val audios = mutableListOf<String>()
+            val bodyLines = mutableListOf<String>()
+
+            // Parse optional italic metadata line directly under heading
+            if (lines.isNotEmpty()) {
+                val first = lines.first().trim()
+                if (first.startsWith("*") && first.endsWith("*") && first.length > 2 && !first.startsWith("**")) {
+                    val metaStr = first.substring(1, first.length - 1)
+                    lines.removeAt(0)
+                    val tokens = metaStr.split(" • ").map { it.trim() }.filter { it.isNotBlank() }
+                    for ((tIdx, tok) in tokens.withIndex()) {
+                        when {
+                            tok.equals("Starred", ignoreCase = true) -> starred = true
+                            tok.startsWith("Mood:", ignoreCase = true) -> {
+                                val mName = tok.substringAfter(":").trim()
+                                mood = JournalMood.entries.firstOrNull {
+                                    it.label.equals(mName, ignoreCase = true) || it.name.equals(mName, ignoreCase = true)
+                                } ?: JournalMood.NONE
+                            }
+                            tok.contains("°F") || tok.contains("°C") -> weather = tok
+                            tIdx == 0 && location.isBlank() -> location = tok
+                            circumstances.isBlank() -> circumstances = tok
+                        }
+                    }
+                }
+            }
+
+            for (line in lines) {
+                val t = line.trim()
+                val photoMatch = mdPhotoLinkRegex.matchEntire(t)
+                val audioMatch = mdAudioLinkRegex.matchEntire(t)
+                when {
+                    promptUsed.isBlank() && t.startsWith("> Prompt:") -> {
+                        promptUsed = t.removePrefix("> Prompt:").trim()
+                    }
+                    photoMatch != null -> {
+                        resolveExtractedMedia(photoMatch.groupValues[1], availablePhotoMap, existingPhotosDir)
+                            ?.let { photos += it }
+                    }
+                    audioMatch != null -> {
+                        resolveExtractedMedia(audioMatch.groupValues[1], availableAudioMap, existingAudioDir)
+                            ?.let { audios += it }
+                    }
+                    t.startsWith("Tags:") -> {
+                        tags += t.removePrefix("Tags:")
+                            .split(',')
+                            .map { it.trim().removePrefix("#").trim() }
+                            .filter { it.isNotBlank() }
+                    }
+                    else -> bodyLines += line
+                }
+            }
+
+            val body = bodyLines.joinToString("\n").trim()
+            if (title.isBlank() && body.isBlank() && photos.isEmpty() && audios.isEmpty()) continue
+
+            val finalEpoch = epochMs ?: System.currentTimeMillis()
+            val cal = calendarFromEpoch(finalEpoch)
+            val stableHash = (title + "|" + body.take(120) + "|" + index).hashCode()
+            results += JournalEntry(
+                externalId = "ljmd_${finalEpoch / 60_000L}_$stableHash",
+                createdAtEpochMs = finalEpoch,
+                updatedAtEpochMs = finalEpoch,
+                year = cal.get(Calendar.YEAR),
+                month = cal.get(Calendar.MONTH) + 1,
+                dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
+                title = title,
+                body = body,
+                promptUsed = promptUsed,
+                mood = mood,
+                tags = tags.distinct(),
+                locationName = location,
+                weatherSummary = weather,
+                circumstances = circumstances,
+                photoFiles = photos.distinct(),
+                audioFiles = audios.distinct(),
+                starred = starred,
+                sourceApp = "Light Journal Markdown",
+            )
+        }
+        return results
+    }
+
+    /**
+     * Parses a single Markdown (.md) or Plain Text (.txt) note from Light Journal's `entries/` folder,
+     * Apple Notes, Obsidian, etc. Automatically strips YAML frontmatter and restores structured metadata.
+     */
+    fun parseNoteFile(
+        fileName: String,
+        rawText: String,
+        availablePhotoMap: Map<String, String> = emptyMap(),
+        availableAudioMap: Map<String, String> = emptyMap(),
+        existingPhotosDir: File? = null,
+        existingAudioDir: File? = null,
+    ): JournalEntry {
+        val normalized = rawText.replace("\r\n", "\n").trim()
+        val frontmatter = extractYamlFrontmatter(normalized)
+        if (frontmatter != null) {
+            return buildEntryFromFrontmatter(
+                fileName = fileName,
+                fields = frontmatter.first,
+                markdownBody = frontmatter.second,
+                availablePhotoMap = availablePhotoMap,
+                availableAudioMap = availableAudioMap,
+                existingPhotosDir = existingPhotosDir,
+                existingAudioDir = existingAudioDir,
+            )
+        }
+
         val detectedEpoch = extractDateFromText(fileName)
-            ?: extractDateFromText(cleaned.lineSequence().firstOrNull().orEmpty())
+            ?: extractDateFromText(normalized.lineSequence().firstOrNull().orEmpty())
             ?: System.currentTimeMillis()
         val cal = calendarFromEpoch(detectedEpoch)
 
-        val (parsedTitle, body) = splitTitleAndBody(cleaned)
+        val (parsedTitle, body) = splitTitleAndBody(normalized)
         val fallbackTitle = fileName.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim()
         val finalTitle = parsedTitle.ifBlank { fallbackTitle }
 
-        val stableHash = (fileName + "|" + cleaned.take(120)).hashCode()
+        val stableHash = (fileName + "|" + normalized.take(120)).hashCode()
         return JournalEntry(
             externalId = "note_${detectedEpoch / 86_400_000L}_$stableHash",
             createdAtEpochMs = detectedEpoch,
@@ -400,8 +806,166 @@ object JournalImportParser {
             month = cal.get(Calendar.MONTH) + 1,
             dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
             title = finalTitle,
-            body = body.ifBlank { cleaned },
+            body = body.ifBlank { normalized },
             sourceApp = "Notes Import",
+        )
+    }
+
+    private fun extractYamlFrontmatter(text: String): Pair<Map<String, String>, String>? {
+        val lines = text.lines()
+        if (lines.size < 3 || lines.first().trim() != "---") return null
+        val endIdx = lines.drop(1).indexOfFirst { it.trim() == "---" }
+        if (endIdx < 0) return null
+        val fmLines = lines.subList(1, endIdx + 1)
+        val fields = linkedMapOf<String, String>()
+        for (line in fmLines) {
+            val colon = line.indexOf(':')
+            if (colon <= 0) continue
+            val key = line.substring(0, colon).trim().lowercase(Locale.US)
+            val value = line.substring(colon + 1).trim()
+            if (key.isNotEmpty()) fields[key] = value
+        }
+        if (fields.isEmpty()) return null
+        val rest = lines.drop(endIdx + 2).joinToString("\n").trim()
+        return fields to rest
+    }
+
+    private fun parseYamlString(raw: String?): String {
+        if (raw == null) return ""
+        val trimmed = raw.trim()
+        if (trimmed.length >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+            return trimmed.substring(1, trimmed.length - 1)
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+        }
+        if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+            return trimmed.substring(1, trimmed.length - 1)
+        }
+        return trimmed
+    }
+
+    private fun parseYamlList(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val inner = raw.trim().removePrefix("[").removeSuffix("]").trim()
+        if (inner.isBlank()) return emptyList()
+        return inner.split(',')
+            .map { parseYamlString(it).trim() }
+            .filter { it.isNotBlank() }
+    }
+
+    private fun buildEntryFromFrontmatter(
+        fileName: String,
+        fields: Map<String, String>,
+        markdownBody: String,
+        availablePhotoMap: Map<String, String>,
+        availableAudioMap: Map<String, String>,
+        existingPhotosDir: File?,
+        existingAudioDir: File?,
+    ): JournalEntry {
+        val dateStr = parseYamlString(fields["date"])
+        val timeStr = parseYamlString(fields["time"])
+        val timeParts = timeStr.split(':')
+        val hour = timeParts.getOrNull(0)?.toIntOrNull()?.coerceIn(0, 23) ?: 12
+        val minute = timeParts.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 59) ?: 0
+        val epochMs = parseDateIsoToEpoch(dateStr, hour, minute)
+            ?: extractDateFromText(fileName)
+            ?: System.currentTimeMillis()
+        val cal = calendarFromEpoch(epochMs)
+
+        var title = parseYamlString(fields["title"])
+        val moodStr = parseYamlString(fields["mood"])
+        val mood = JournalMood.entries.firstOrNull {
+            it.label.equals(moodStr, ignoreCase = true) || it.name.equals(moodStr, ignoreCase = true)
+        } ?: JournalMood.NONE
+        val location = parseYamlString(fields["location"])
+        val weather = parseYamlString(fields["weather"])
+        val circumstances = parseYamlString(fields["circumstances"])
+        val starred = parseYamlString(fields["starred"]).equals("true", ignoreCase = true)
+        val tags = parseYamlList(fields["tags"])
+        val source = parseYamlString(fields["source"]).ifBlank { "Notes Import" }
+        val extIdFromFm = parseYamlString(fields["external_id"]).ifBlank { parseYamlString(fields["id"]) }
+
+        val photos = parseYamlList(fields["photos"]).mapNotNull { ref ->
+            resolveExtractedMedia(ref, availablePhotoMap, existingPhotosDir)
+        }.toMutableList()
+        val audios = parseYamlList(fields["audio"]).mapNotNull { ref ->
+            resolveExtractedMedia(ref, availableAudioMap, existingAudioDir)
+        }.toMutableList()
+
+        // Clean export template wrapper lines (# Title, *Pretty Date*, > Prompt:, ## Photos, ## Voice Memos)
+        val lines = markdownBody.lines().toMutableList()
+        while (lines.isNotEmpty() && lines.first().isBlank()) lines.removeAt(0)
+        if (lines.isNotEmpty() && lines.first().startsWith("# ")) {
+            val heading = lines.first().removePrefix("# ").trim()
+            if (title.isBlank() && !prettyExportDateRegex.matches(heading)) {
+                title = heading
+            }
+            lines.removeAt(0)
+            while (lines.isNotEmpty() && lines.first().isBlank()) lines.removeAt(0)
+        }
+        if (lines.isNotEmpty()) {
+            val first = lines.first().trim()
+            if (first.startsWith("*") && first.endsWith("*") && first.length > 2) {
+                val inner = first.substring(1, first.length - 1).trim()
+                if (prettyExportDateRegex.matches(inner)) {
+                    lines.removeAt(0)
+                    while (lines.isNotEmpty() && lines.first().isBlank()) lines.removeAt(0)
+                }
+            }
+        }
+
+        var promptUsed = ""
+        val cleanBodyLines = mutableListOf<String>()
+        var inTrailingMediaSection = false
+        for (line in lines) {
+            val t = line.trim()
+            if (t == "## Photos" || t == "## Voice Memos") {
+                inTrailingMediaSection = true
+                continue
+            }
+            if (inTrailingMediaSection) {
+                val pMatch = mdPhotoLinkRegex.matchEntire(t)
+                val aMatch = mdAudioLinkRegex.matchEntire(t)
+                if (pMatch != null) {
+                    resolveExtractedMedia(pMatch.groupValues[1], availablePhotoMap, existingPhotosDir)?.let { photos += it }
+                    continue
+                }
+                if (aMatch != null) {
+                    resolveExtractedMedia(aMatch.groupValues[1], availableAudioMap, existingAudioDir)?.let { audios += it }
+                    continue
+                }
+                if (t.isBlank()) continue
+                // Non-media text encountered after section heading -> stop skipping
+                inTrailingMediaSection = false
+            }
+            if (promptUsed.isBlank() && t.startsWith("> Prompt:")) {
+                promptUsed = t.removePrefix("> Prompt:").trim()
+            } else {
+                cleanBodyLines += line
+            }
+        }
+
+        val cleanBody = cleanBodyLines.joinToString("\n").trim()
+        val stableHash = (title + "|" + cleanBody.take(120) + "|" + dateStr).hashCode()
+        return JournalEntry(
+            externalId = extIdFromFm.ifBlank { "note_${epochMs / 86_400_000L}_$stableHash" },
+            createdAtEpochMs = epochMs,
+            updatedAtEpochMs = epochMs,
+            year = cal.get(Calendar.YEAR),
+            month = cal.get(Calendar.MONTH) + 1,
+            dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
+            title = title,
+            body = cleanBody,
+            promptUsed = promptUsed,
+            mood = mood,
+            tags = tags.distinct(),
+            locationName = location,
+            weatherSummary = weather,
+            circumstances = circumstances,
+            photoFiles = photos.distinct(),
+            audioFiles = audios.distinct(),
+            starred = starred,
+            sourceApp = source,
         )
     }
 

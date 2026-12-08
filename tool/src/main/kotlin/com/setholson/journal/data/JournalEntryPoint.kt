@@ -24,16 +24,18 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 
 const val JOURNAL_EXPORT_JOB_KEY = "export-backup"
+const val JOURNAL_REPAIR_JOB_KEY = "repair-journal"
 
 data class UsbImportSummary(
     val entriesImported: Int = 0,
+    val entriesRepaired: Int = 0,
     val photosImported: Int = 0,
     val audioImported: Int = 0,
     val photosQueuedForOcr: Int = 0,
     val filesProcessed: Int = 0,
 ) {
     val anythingImported: Boolean
-        get() = entriesImported > 0 || photosQueuedForOcr > 0 || filesProcessed > 0
+        get() = entriesImported > 0 || entriesRepaired > 0 || photosQueuedForOcr > 0 || filesProcessed > 0
 }
 
 /**
@@ -41,16 +43,14 @@ data class UsbImportSummary(
  * and LightOS Cloud Backup exposure under `files/shared/`.
  *
  * Shared directory layout:
- * - `files/shared/import/`  — Drop Day One `.zip`/`.json`, Light Journal Backup `.zip`/`.json`,
- *                             `.md`/`.txt` notes, voice memos, or notebook photos (auto-OCR).
+ * - `files/shared/import/`  — Drop Light Journal `.zip` backups, unzipped backup folders,
+ *                             Day One `.zip`/`.json`, `.md`/`.txt` notes, voice memos, or notebook photos.
  * - `files/shared/entries/` — Auto-mirrored lossless `LightJournal-Backup.json`, human-readable
  *                             `Journal.md`, `photos/`, and `audio/` (`canBeBackedUp = true`).
  */
 object JournalUsbSync {
     private val importMutex = Mutex()
     private val mirrorMutex = Mutex()
-
-    private val PHOTO_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
 
     fun sharedRoot(filesDir: File): File =
         File(filesDir, LightFileProvider.SHARED_DIR).apply { if (!exists()) mkdirs() }
@@ -89,75 +89,296 @@ object JournalUsbSync {
 
     /**
      * Processes any files dropped into `files/shared/import/` over USB Dashboard.
-     * Successfully processed files are deleted from the drop folder so they won't re-import.
+     * Supports BOTH single `.zip` backups AND unzipped backup folders (arriving all at once
+     * or one file at a time in any order) without creating duplicates, giant combined entries,
+     * README entries, or unlinked voice memos.
      */
     suspend fun processUsbImportFolder(repository: JournalRepository): UsbImportSummary =
         withContext(Dispatchers.IO) {
             importMutex.withLock {
                 val dropDir = importDir(repository.rootFilesDir)
-                val files = dropDir.walkTopDown()
-                    .filter { it.isFile && !it.name.startsWith(".") }
+                val allFiles = dropDir.walkTopDown()
+                    .filter { file ->
+                        file.isFile &&
+                            !file.name.startsWith(".") &&
+                            !file.relativeTo(dropDir).path.replace('\\', '/').contains("__MACOSX")
+                    }
                     .sortedBy { it.lastModified() }
                     .toList()
-                if (files.isEmpty()) return@withLock UsbImportSummary()
+                if (allFiles.isEmpty()) return@withLock UsbImportSummary()
 
                 val useCelsius = runCatching { repository.getSettings().useCelsius }.getOrDefault(false)
                 var totalEntries = 0
+                var totalRepaired = 0
                 var totalPhotos = 0
                 var totalAudio = 0
                 var processedFiles = 0
                 val queuedPhotoPairs = mutableListOf<Pair<String, String>>()
 
-                for (file in files) {
+                val zipFiles = mutableListOf<File>()
+                val jsonFiles = mutableListOf<File>()
+                val textFiles = mutableListOf<File>()
+                val photoFiles = mutableListOf<File>()
+                val audioFiles = mutableListOf<File>()
+
+                for (file in allFiles) {
                     val lower = file.name.lowercase(Locale.US)
                     val ext = lower.substringAfterLast('.', "")
+                    when {
+                        ext == "zip" -> zipFiles += file
+                        ext == "json" -> jsonFiles += file
+                        ext == "md" || ext == "txt" -> textFiles += file
+                        JournalImportParser.isPhotoFileName(lower) -> photoFiles += file
+                        JournalImportParser.isAudioFileName(lower) -> audioFiles += file
+                    }
+                }
+
+                // Phase 1: Process `.zip` archives first
+                for (zip in zipFiles) {
                     var consumed = false
                     runCatching {
-                        when {
-                            ext == "zip" -> {
-                                val batch = JournalImportParser.parseZipExport(
-                                    zipBytes = file.readBytes(),
-                                    photosDir = repository.photosDir,
-                                    useCelsius = useCelsius,
-                                    audioDir = repository.audioDir,
+                        val batch = JournalImportParser.parseZipExport(
+                            zipBytes = zip.readBytes(),
+                            photosDir = repository.photosDir,
+                            useCelsius = useCelsius,
+                            audioDir = repository.audioDir,
+                        )
+                        val report: ImportReport = repository.importBatch(batch)
+                        totalEntries += report.entriesImported
+                        totalRepaired += report.entriesRepaired
+                        totalPhotos += report.photosImported
+                        totalAudio += report.audioImported
+                        consumed = true
+                    }
+                    if (consumed) {
+                        processedFiles++
+                        runCatching { zip.delete() }
+                    }
+                }
+
+                // Phase 2: Folder-aware import when a structured JSON backup is present alongside loose media/notes
+                if (jsonFiles.isNotEmpty()) {
+                    val availablePhotoMap = mutableMapOf<String, String>()
+                    val availableAudioMap = mutableMapOf<String, String>()
+                    val savedAudioNames = mutableListOf<Pair<File, String>>()
+
+                    for (photo in photoFiles) {
+                        runCatching {
+                            val relPath = photo.relativeTo(dropDir).path.replace('\\', '/').lowercase(Locale.US)
+                            val lower = photo.name.lowercase(Locale.US)
+                            val baseKey = lower.substringBeforeLast('.')
+                            val savedName = JournalImportParser.writeOrReuseMediaBytes(
+                                bytes = photo.readBytes(),
+                                originalFileName = photo.name,
+                                targetDir = repository.photosDir,
+                                fallbackPrefix = "imp",
+                                defaultExt = lower.substringAfterLast('.', "jpg"),
+                            )
+                            availablePhotoMap[relPath] = savedName
+                            availablePhotoMap[lower] = savedName
+                            availablePhotoMap[baseKey] = savedName
+                            totalPhotos++
+                            processedFiles++
+                            runCatching { photo.delete() }
+                        }
+                    }
+
+                    for (audio in audioFiles) {
+                        runCatching {
+                            val relPath = audio.relativeTo(dropDir).path.replace('\\', '/').lowercase(Locale.US)
+                            val lower = audio.name.lowercase(Locale.US)
+                            val baseKey = lower.substringBeforeLast('.')
+                            val savedName = JournalImportParser.writeOrReuseMediaBytes(
+                                bytes = audio.readBytes(),
+                                originalFileName = audio.name,
+                                targetDir = repository.audioDir,
+                                fallbackPrefix = "imp_audio",
+                                defaultExt = lower.substringAfterLast('.', "m4a"),
+                            )
+                            availableAudioMap[relPath] = savedName
+                            availableAudioMap[lower] = savedName
+                            availableAudioMap[baseKey] = savedName
+                            savedAudioNames += audio to savedName
+                            totalAudio++
+                            processedFiles++
+                            runCatching { audio.delete() }
+                        }
+                    }
+
+                    var isLightJournalBackupFolder = false
+                    val referencedAudios = mutableSetOf<String>()
+                    for (jsonFile in jsonFiles) {
+                        var consumed = false
+                        runCatching {
+                            val raw = jsonFile.readText(Charsets.UTF_8)
+                            val batch = JournalImportParser.parseDayOneJson(
+                                rawJson = raw,
+                                availablePhotoMap = availablePhotoMap,
+                                useCelsius = useCelsius,
+                                availableAudioMap = availableAudioMap,
+                                existingPhotosDir = repository.photosDir,
+                                existingAudioDir = repository.audioDir,
+                            )
+                            if (batch.sourceLabel == "Light Journal Backup") {
+                                isLightJournalBackupFolder = true
+                            }
+                            batch.entries.forEach { e -> referencedAudios += e.audioFiles }
+                            val report = repository.importBatch(batch)
+                            totalEntries += report.entriesImported
+                            totalRepaired += report.entriesRepaired
+                            consumed = true
+                        }
+                        if (consumed) {
+                            processedFiles++
+                            runCatching { jsonFile.delete() }
+                        }
+                    }
+
+                    // For text/markdown files in the same folder: skip README.txt, and when LightJournal-Backup.json
+                    // was present skip Journal.md and entries/*.md mirror copies so they never create duplicates.
+                    for (txt in textFiles) {
+                        var consumed = false
+                        runCatching {
+                            val relPath = txt.relativeTo(dropDir).path.replace('\\', '/').lowercase(Locale.US)
+                            val raw = txt.readText(Charsets.UTF_8)
+                            val isBackupMirrorMd = isLightJournalBackupFolder && (
+                                txt.name.equals("Journal.md", ignoreCase = true) ||
+                                    JournalImportParser.isCombinedJournalExportMarkdown(raw) ||
+                                    relPath.startsWith("entries/") ||
+                                    relPath.contains("/entries/")
                                 )
-                                val report: ImportReport = repository.importBatch(batch)
-                                totalEntries += report.entriesImported
-                                totalPhotos += report.photosImported
-                                totalAudio += report.audioImported
-                                consumed = true
+                            when {
+                                JournalImportParser.isBackupReadmeFile(txt.name, raw) -> consumed = true
+                                isBackupMirrorMd -> consumed = true
+                                JournalImportParser.isCombinedJournalExportMarkdown(raw) -> {
+                                    val split = JournalImportParser.parseCombinedJournalMarkdown(
+                                        rawMarkdown = raw,
+                                        availablePhotoMap = availablePhotoMap,
+                                        availableAudioMap = availableAudioMap,
+                                        existingPhotosDir = repository.photosDir,
+                                        existingAudioDir = repository.audioDir,
+                                    )
+                                    val report = repository.importBatch(
+                                        ParsedImportBatch(split, 0, "Light Journal Markdown"),
+                                    )
+                                    totalEntries += report.entriesImported
+                                    totalRepaired += report.entriesRepaired
+                                    consumed = true
+                                }
+                                else -> {
+                                    val entry = JournalImportParser.parseNoteFile(
+                                        fileName = txt.name,
+                                        rawText = raw,
+                                        availablePhotoMap = availablePhotoMap,
+                                        availableAudioMap = availableAudioMap,
+                                        existingPhotosDir = repository.photosDir,
+                                        existingAudioDir = repository.audioDir,
+                                    )
+                                    val report = repository.importBatch(
+                                        ParsedImportBatch(listOf(entry), 0, "USB Dashboard Note"),
+                                    )
+                                    totalEntries += report.entriesImported
+                                    totalRepaired += report.entriesRepaired
+                                    consumed = true
+                                }
                             }
-                            ext == "json" -> {
-                                val raw = file.readText(Charsets.UTF_8)
-                                val batch = JournalImportParser.parseDayOneJson(
-                                    rawJson = raw,
-                                    useCelsius = useCelsius,
+                        }
+                        if (consumed) {
+                            processedFiles++
+                            runCatching { txt.delete() }
+                        }
+                    }
+
+                    // Never create standalone Voice Memo entries for audio files in a backup folder
+                    // that were already linked to JSON entries or came from a backup `audio/` folder.
+                    if (!isLightJournalBackupFolder) {
+                        for ((origFile, savedName) in savedAudioNames) {
+                            val relPath = origFile.relativeTo(dropDir).path.replace('\\', '/').lowercase(Locale.US)
+                            val isBackupAudio = relPath.startsWith("audio/") || relPath.contains("/audio/") ||
+                                JournalImportParser.isBackupMediaFileName(origFile.name)
+                            if (savedName !in referencedAudios && !isBackupAudio) {
+                                runCatching {
+                                    val entry = JournalImportParser.parseStandaloneAudioEntry(origFile.name, savedName)
+                                    val report = repository.importBatch(
+                                        ParsedImportBatch(listOf(entry), 0, "USB Voice Memo", extractedAudioCount = 1),
+                                    )
+                                    totalEntries += report.entriesImported
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Phase 3: Loose files without a JSON in this batch (either standalone user files OR
+                    // files arriving one-by-one from Light Dash during an unzipped folder upload!)
+                    for (txt in textFiles) {
+                        var consumed = false
+                        runCatching {
+                            val raw = txt.readText(Charsets.UTF_8)
+                            when {
+                                JournalImportParser.isBackupReadmeFile(txt.name, raw) -> consumed = true
+                                JournalImportParser.isCombinedJournalExportMarkdown(raw) -> {
+                                    val split = JournalImportParser.parseCombinedJournalMarkdown(
+                                        rawMarkdown = raw,
+                                        existingPhotosDir = repository.photosDir,
+                                        existingAudioDir = repository.audioDir,
+                                    )
+                                    val report = repository.importBatch(
+                                        ParsedImportBatch(split, 0, "Light Journal Markdown"),
+                                    )
+                                    totalEntries += report.entriesImported
+                                    totalRepaired += report.entriesRepaired
+                                    consumed = true
+                                }
+                                else -> {
+                                    val entry = JournalImportParser.parseNoteFile(
+                                        fileName = txt.name,
+                                        rawText = raw,
+                                        existingPhotosDir = repository.photosDir,
+                                        existingAudioDir = repository.audioDir,
+                                    )
+                                    val report = repository.importBatch(
+                                        ParsedImportBatch(listOf(entry), 0, "USB Dashboard Note"),
+                                    )
+                                    totalEntries += report.entriesImported
+                                    totalRepaired += report.entriesRepaired
+                                    consumed = true
+                                }
+                            }
+                        }
+                        if (consumed) {
+                            processedFiles++
+                            runCatching { txt.delete() }
+                        }
+                    }
+
+                    for (audio in audioFiles) {
+                        var consumed = false
+                        runCatching {
+                            val bytes = audio.readBytes()
+                            val relPath = audio.relativeTo(dropDir).path.replace('\\', '/').lowercase(Locale.US)
+                            val attachedToExisting = repository.attachIncomingAudioFile(audio.name, bytes)
+                            if (attachedToExisting) {
+                                totalAudio++
+                                totalRepaired++
+                                consumed = true
+                            } else if (relPath.startsWith("audio/") || relPath.contains("/audio/") ||
+                                JournalImportParser.isBackupMediaFileName(audio.name)
+                            ) {
+                                // Backup audio file arrived before LightJournal-Backup.json:
+                                // stage directly into audioDir with its clean filename so JSON links it immediately!
+                                JournalImportParser.writeOrReuseMediaBytes(
+                                    bytes = bytes,
+                                    originalFileName = audio.name,
+                                    targetDir = repository.audioDir,
+                                    fallbackPrefix = "memo",
+                                    defaultExt = audio.name.substringAfterLast('.', "m4a"),
                                 )
-                                val report = repository.importBatch(batch)
-                                totalEntries += report.entriesImported
+                                totalAudio++
                                 consumed = true
-                            }
-                            ext == "md" || ext == "txt" -> {
-                                val raw = file.readText(Charsets.UTF_8)
-                                val entry = JournalImportParser.parseNoteFile(file.name, raw)
-                                val report = repository.importBatch(
-                                    ParsedImportBatch(
-                                        entries = listOf(entry),
-                                        extractedPhotoCount = 0,
-                                        sourceLabel = "USB Dashboard Note",
-                                    ),
-                                )
-                                totalEntries += report.entriesImported
-                                consumed = true
-                            }
-                            ext in PHOTO_EXTENSIONS -> {
-                                val savedName = repository.savePhotoBytes(file.readBytes(), ext)
-                                queuedPhotoPairs += savedName to file.name
-                                consumed = true
-                            }
-                            JournalImportParser.isAudioFileName(lower) -> {
-                                val savedName = repository.saveAudioBytes(file.readBytes(), ext)
-                                val entry = JournalImportParser.parseStandaloneAudioEntry(file.name, savedName)
+                            } else {
+                                val ext = audio.name.substringAfterLast('.', "m4a")
+                                val savedName = repository.saveAudioBytes(bytes, ext)
+                                val entry = JournalImportParser.parseStandaloneAudioEntry(audio.name, savedName)
                                 val report = repository.importBatch(
                                     ParsedImportBatch(
                                         entries = listOf(entry),
@@ -167,14 +388,50 @@ object JournalUsbSync {
                                     ),
                                 )
                                 totalEntries += report.entriesImported
-                                totalAudio += 1
+                                totalAudio++
                                 consumed = true
                             }
                         }
+                        if (consumed) {
+                            processedFiles++
+                            runCatching { audio.delete() }
+                        }
                     }
-                    if (consumed) {
-                        processedFiles++
-                        runCatching { file.delete() }
+
+                    for (photo in photoFiles) {
+                        var consumed = false
+                        runCatching {
+                            val bytes = photo.readBytes()
+                            val relPath = photo.relativeTo(dropDir).path.replace('\\', '/').lowercase(Locale.US)
+                            val attachedToExisting = repository.attachIncomingPhotoFile(photo.name, bytes)
+                            if (attachedToExisting) {
+                                totalPhotos++
+                                totalRepaired++
+                                consumed = true
+                            } else if (relPath.startsWith("photos/") || relPath.contains("/photos/") ||
+                                JournalImportParser.isBackupMediaFileName(photo.name)
+                            ) {
+                                // Backup photo arrived before LightJournal-Backup.json: stage cleanly (do NOT OCR!)
+                                JournalImportParser.writeOrReuseMediaBytes(
+                                    bytes = bytes,
+                                    originalFileName = photo.name,
+                                    targetDir = repository.photosDir,
+                                    fallbackPrefix = "photo",
+                                    defaultExt = photo.name.substringAfterLast('.', "jpg"),
+                                )
+                                totalPhotos++
+                                consumed = true
+                            } else {
+                                val ext = photo.name.substringAfterLast('.', "jpg")
+                                val savedName = repository.savePhotoBytes(bytes, ext)
+                                queuedPhotoPairs += savedName to photo.name
+                                consumed = true
+                            }
+                        }
+                        if (consumed) {
+                            processedFiles++
+                            runCatching { photo.delete() }
+                        }
                     }
                 }
 
@@ -182,19 +439,23 @@ object JournalUsbSync {
                     PhotoTranscriptionQueue.enqueuePhotos(repository, queuedPhotoPairs)
                 }
 
-                // Clean up any empty subdirectories left behind in import/
+                // Clean up any empty subdirectories (and macOS junk like __MACOSX/.DS_Store) left behind in import/
                 dropDir.listFiles()?.filter { it.isDirectory }?.forEach { sub ->
-                    if (sub.walkTopDown().none { it.isFile }) {
+                    val hasRealFile = sub.walkTopDown().any { f ->
+                        f.isFile && !f.name.startsWith(".") && !f.path.contains("__MACOSX")
+                    }
+                    if (!hasRealFile) {
                         runCatching { sub.deleteRecursively() }
                     }
                 }
 
-                if (totalEntries > 0 || totalPhotos > 0 || totalAudio > 0) {
+                if (totalEntries > 0 || totalRepaired > 0 || totalPhotos > 0 || totalAudio > 0) {
                     syncSharedBackupMirror(repository)
                 }
 
                 UsbImportSummary(
                     entriesImported = totalEntries,
+                    entriesRepaired = totalRepaired,
                     photosImported = totalPhotos,
                     audioImported = totalAudio,
                     photosQueuedForOcr = queuedPhotoPairs.size,
@@ -270,6 +531,17 @@ val journalExportBackupJob: LightJobHandler = { ctx, _ ->
     }
 }
 
+@LightJob(JOURNAL_REPAIR_JOB_KEY)
+val journalRepairJob: LightJobHandler = { ctx, _ ->
+    val repo = JournalRepository.open(ctx)
+    JournalUsbSync.processUsbImportFolder(repo)
+    val report = repo.repairAndCleanImportedJournal()
+    LightJobResult.Success(
+        outputFilePath = null,
+        message = report.toSummaryLine(),
+    )
+}
+
 @EntryPoint
 object JournalEntryPoint : LightEntryPoint {
     private val _usbUpdateCount = MutableStateFlow(0L)
@@ -280,7 +552,7 @@ object JournalEntryPoint : LightEntryPoint {
         roots = listOf(
             ClientLeafNode(
                 FileBrowserSpec(
-                    label = "Import (Drop Backups, Day One, Notes, Photos, Audio)",
+                    label = "Import (Drop Backup .zip, Folder, Day One, Notes, Audio)",
                     path = "import",
                 ),
                 canBeBackedUp = false,
@@ -298,6 +570,14 @@ object JournalEntryPoint : LightEntryPoint {
                     path = JOURNAL_EXPORT_JOB_KEY,
                     headerText = "Packages all journal entries (JSON + Markdown), photos, and voice memos into a single .zip file ready to download over USB.",
                     buttonText = "Create Backup ZIP",
+                ),
+            ),
+            ClientLeafNode(
+                JobSpec(
+                    label = "Clean Up & Repair Journal",
+                    path = JOURNAL_REPAIR_JOB_KEY,
+                    headerText = "Removes duplicate imports, splits any giant combined export entry, and relinks voice memos and photos to their proper entries.",
+                    buttonText = "Repair & Clean Up",
                 ),
             ),
         ),
