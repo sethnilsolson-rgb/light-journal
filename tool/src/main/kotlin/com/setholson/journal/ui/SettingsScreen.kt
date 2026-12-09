@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,7 +39,7 @@ import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
-import com.thelightphone.sdk.textentry.LightTextEditResult
+import com.thelightphone.sdk.rememberKeyboardOptions
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
@@ -229,10 +231,15 @@ class SettingsScreen(
         val themeColors by LightThemeController.colors.collectAsState()
         val settings by viewModel.settings.collectAsState()
         val stats by viewModel.stats.collectAsState()
+        val editorMode by viewModel.editorMode.collectAsState()
         val cityResults by viewModel.cityResults.collectAsState()
         val cityStatus by viewModel.cityStatus.collectAsState()
         val transcriptionStatus by viewModel.transcriptionStatus.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val isDark = LightThemeController.isDarkTheme
+
+        val textFieldState = rememberTextFieldState("")
+        val keyboardOptionsFlow = rememberKeyboardOptions()
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -243,9 +250,41 @@ class SettingsScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(bg)
-                    .swipeToBack { goBack() },
+                    .then(if (editorMode == null) Modifier.swipeToBack { goBack() } else Modifier),
             ) {
-                Column(modifier = Modifier.fillMaxSize()) {
+                when (editorMode) {
+                    SettingsEditorMode.CITY_SEARCH -> {
+                        JournalCenteredInputComposer(
+                            title = "Default City",
+                            state = textFieldState,
+                            keyboardOptionsFlow = keyboardOptionsFlow,
+                            vibrator = sealedActivity.vibrator,
+                            submitLabel = "Search",
+                            placeholder = "City name",
+                            initialCaps = true,
+                            onSubmit = { text -> viewModel.searchCity(text) },
+                            onBack = { viewModel.closeEditor() },
+                            editorKey = "settings-city",
+                            isForeground = isForeground,
+                        )
+                    }
+                    SettingsEditorMode.API_KEY -> {
+                        JournalCenteredInputComposer(
+                            title = "API Key",
+                            state = textFieldState,
+                            keyboardOptionsFlow = keyboardOptionsFlow,
+                            vibrator = sealedActivity.vibrator,
+                            submitLabel = "Save",
+                            placeholder = "Paste or type API key",
+                            initialCaps = false,
+                            onSubmit = { text -> viewModel.saveApiKey(text) },
+                            onBack = { viewModel.closeEditor() },
+                            editorKey = "settings-apikey",
+                            isForeground = isForeground,
+                        )
+                    }
+                    null -> {
+                        Column(modifier = Modifier.fillMaxSize()) {
                             LightTopBar(
                                 leftButton = LightBarButton.LightIcon(
                                     icon = LightIcons.BACK,
@@ -275,17 +314,8 @@ class SettingsScreen(
                                     subtitle = settings.defaultCity.ifBlank { "Not set" },
                                     badge = "Set",
                                     onClick = {
-                                        editText(
-                                            title = "Default City",
-                                            text = "",
-                                            singleLine = true,
-                                            autoCapitalize = true,
-                                            submitIcon = LightIcons.SEARCH,
-                                        ) { result ->
-                                            if (result is LightTextEditResult.Submitted) {
-                                                viewModel.searchCity(result.text)
-                                            }
-                                        }
+                                        textFieldState.setTextAndPlaceCursorAtEnd("")
+                                        viewModel.openEditor(SettingsEditorMode.CITY_SEARCH)
                                     },
                                     modifier = Modifier.padding(end = sidePad),
                                 )
@@ -354,17 +384,8 @@ class SettingsScreen(
                                     subtitle = TranscriptionService.maskApiKey(settings.transcriptionApiKey),
                                     badge = if (TranscriptionService.isConfigured(settings)) "Edit" else "Set",
                                     onClick = {
-                                        editText(
-                                            title = "API Key",
-                                            text = settings.transcriptionApiKey,
-                                            singleLine = true,
-                                            autoCapitalize = false,
-                                            submitLabel = "Save",
-                                        ) { result ->
-                                            if (result is LightTextEditResult.Submitted) {
-                                                viewModel.saveApiKey(result.text)
-                                            }
-                                        }
+                                        textFieldState.setTextAndPlaceCursorAtEnd(settings.transcriptionApiKey)
+                                        viewModel.openEditor(SettingsEditorMode.API_KEY)
                                     },
                                     modifier = Modifier.padding(end = sidePad),
                                 )
@@ -482,6 +503,8 @@ class SettingsScreen(
                 }
             }
         }
+    }
+}
 
 @Composable
 private fun SettingsMiniButton(

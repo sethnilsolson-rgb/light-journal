@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -53,10 +55,10 @@ import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.checkPermission
+import com.thelightphone.sdk.rememberKeyboardOptions
 import com.thelightphone.sdk.rememberPermissionRequestLauncher
 import com.thelightphone.sdk.shared.LightServiceMethod
 import com.thelightphone.sdk.shared.asKotlinResult
-import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
@@ -408,11 +410,17 @@ class ImportExportViewModel(
     }
 }
 
+private enum class GitHubEditField {
+    REPO,
+    TOKEN,
+}
+
 class ImportExportScreen(
-    sealedActivity: SealedLightActivity,
+    private val sealedActivity: SealedLightActivity,
 ) : LightScreen<Unit, ImportExportViewModel>(sealedActivity) {
 
     private val repository = JournalRepository.open(lightContext)
+    private val isForegroundFlow = MutableStateFlow(true)
 
     override val viewModelClass: Class<ImportExportViewModel>
         get() = ImportExportViewModel::class.java
@@ -423,7 +431,18 @@ class ImportExportScreen(
 
     override fun willShow() {
         super.willShow()
+        isForegroundFlow.value = true
         resumeTickFlow.value += 1
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
@@ -439,6 +458,7 @@ class ImportExportScreen(
     override fun Content() {
         val photoPermissionLauncher = rememberPermissionRequestLauncher(Manifest.permission.READ_MEDIA_IMAGES)
         val resumeTick by resumeTickFlow.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
         val themeColors by LightThemeController.colors.collectAsState()
         val serverUrl by viewModel.serverUrl.collectAsState()
         val status by viewModel.status.collectAsState()
@@ -448,6 +468,9 @@ class ImportExportScreen(
         val albumNeedsPermission by viewModel.albumNeedsPermission.collectAsState()
         val albumLoading by viewModel.albumLoading.collectAsState()
         val selectedIds by viewModel.selectedImageIds.collectAsState()
+        var gitHubEditField by remember { mutableStateOf<GitHubEditField?>(null) }
+        val textFieldState = rememberTextFieldState("")
+        val keyboardOptionsFlow = rememberKeyboardOptions()
 
         LaunchedEffect(resumeTick) {
             viewModel.refreshAlbumIfOpen()
@@ -472,10 +495,54 @@ class ImportExportScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(bg)
-                    .swipeToBack {
-                        if (showAlbum) viewModel.closeAlbumConsolidation() else goBack()
-                    },
+                    .then(
+                        if (gitHubEditField == null) {
+                            Modifier.swipeToBack {
+                                if (showAlbum) viewModel.closeAlbumConsolidation() else goBack()
+                            }
+                        } else {
+                            Modifier
+                        },
+                    ),
             ) {
+                when (gitHubEditField) {
+                    GitHubEditField.REPO -> {
+                        JournalCenteredInputComposer(
+                            title = "GitHub Repo (owner/repo)",
+                            state = textFieldState,
+                            keyboardOptionsFlow = keyboardOptionsFlow,
+                            vibrator = sealedActivity.vibrator,
+                            submitLabel = "Save",
+                            placeholder = "username/journal-backup",
+                            initialCaps = false,
+                            onSubmit = { text ->
+                                gitHubEditField = null
+                                viewModel.updateGitHubRepo(text)
+                            },
+                            onBack = { gitHubEditField = null },
+                            editorKey = "github-repo",
+                            isForeground = isForeground,
+                        )
+                    }
+                    GitHubEditField.TOKEN -> {
+                        JournalCenteredInputComposer(
+                            title = "GitHub Token",
+                            state = textFieldState,
+                            keyboardOptionsFlow = keyboardOptionsFlow,
+                            vibrator = sealedActivity.vibrator,
+                            submitLabel = "Save",
+                            placeholder = "ghp_… or github_pat_…",
+                            initialCaps = false,
+                            onSubmit = { text ->
+                                gitHubEditField = null
+                                viewModel.updateGitHubToken(text)
+                            },
+                            onBack = { gitHubEditField = null },
+                            editorKey = "github-token",
+                            isForeground = isForeground,
+                        )
+                    }
+                    null -> {
                 Column(modifier = Modifier.fillMaxSize()) {
                     LightTopBar(
                         leftButton = LightBarButton.LightIcon(
@@ -610,17 +677,8 @@ class ImportExportScreen(
                                             .weight(1f)
                                             .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
                                             .lightClickable {
-                                                editText(
-                                                    title = "GitHub Repo (owner/repo)",
-                                                    text = settings.githubRepo,
-                                                    singleLine = true,
-                                                    autoCapitalize = false,
-                                                    submitLabel = "Save",
-                                                ) { result ->
-                                                    if (result is LightTextEditResult.Submitted) {
-                                                        viewModel.updateGitHubRepo(result.text)
-                                                    }
-                                                }
+                                                textFieldState.setTextAndPlaceCursorAtEnd(settings.githubRepo)
+                                                gitHubEditField = GitHubEditField.REPO
                                             }
                                             .padding(vertical = 7.dp),
                                         contentAlignment = Alignment.Center,
@@ -632,17 +690,8 @@ class ImportExportScreen(
                                             .weight(1f)
                                             .border(1.dp, content.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
                                             .lightClickable {
-                                                editText(
-                                                    title = "GitHub Token",
-                                                    text = "",
-                                                    singleLine = true,
-                                                    autoCapitalize = false,
-                                                    submitLabel = "Save",
-                                                ) { result ->
-                                                    if (result is LightTextEditResult.Submitted) {
-                                                        viewModel.updateGitHubToken(result.text)
-                                                    }
-                                                }
+                                                textFieldState.setTextAndPlaceCursorAtEnd("")
+                                                gitHubEditField = GitHubEditField.TOKEN
                                             }
                                             .padding(vertical = 7.dp),
                                         contentAlignment = Alignment.Center,
@@ -666,17 +715,8 @@ class ImportExportScreen(
                                             .weight(1f)
                                             .border(1.dp, content.copy(alpha = 0.65f), RoundedCornerShape(5.dp))
                                             .lightClickable {
-                                                editText(
-                                                    title = "GitHub Repo (owner/repo)",
-                                                    text = settings.githubRepo,
-                                                    singleLine = true,
-                                                    autoCapitalize = false,
-                                                    submitLabel = "Save",
-                                                ) { result ->
-                                                    if (result is LightTextEditResult.Submitted) {
-                                                        viewModel.updateGitHubRepo(result.text)
-                                                    }
-                                                }
+                                                textFieldState.setTextAndPlaceCursorAtEnd(settings.githubRepo)
+                                                gitHubEditField = GitHubEditField.REPO
                                             }
                                             .padding(vertical = 8.dp),
                                         contentAlignment = Alignment.Center,
@@ -691,17 +731,8 @@ class ImportExportScreen(
                                             .weight(1f)
                                             .border(1.dp, content.copy(alpha = 0.65f), RoundedCornerShape(5.dp))
                                             .lightClickable {
-                                                editText(
-                                                    title = "GitHub Token",
-                                                    text = settings.githubToken,
-                                                    singleLine = true,
-                                                    autoCapitalize = false,
-                                                    submitLabel = "Save",
-                                                ) { result ->
-                                                    if (result is LightTextEditResult.Submitted) {
-                                                        viewModel.updateGitHubToken(result.text)
-                                                    }
-                                                }
+                                                textFieldState.setTextAndPlaceCursorAtEnd(settings.githubToken)
+                                                gitHubEditField = GitHubEditField.TOKEN
                                             }
                                             .padding(vertical = 8.dp),
                                         contentAlignment = Alignment.Center,
@@ -1120,6 +1151,8 @@ class ImportExportScreen(
                             }
                         }
                     }
+                    }
+                }
                 }
             }
         }

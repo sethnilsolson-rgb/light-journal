@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -27,7 +29,7 @@ import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
-import com.thelightphone.sdk.textentry.LightTextEditResult
+import com.thelightphone.sdk.rememberKeyboardOptions
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
@@ -65,6 +67,9 @@ class JournalSearchViewModel(
     private val _filter = MutableStateFlow(JournalFilter.ALL)
     val filter: StateFlow<JournalFilter> = _filter.asStateFlow()
 
+    private val _isEditing = MutableStateFlow(false)
+    val isEditing: StateFlow<Boolean> = _isEditing.asStateFlow()
+
     private val _results = MutableStateFlow<List<JournalEntry>>(emptyList())
     val results: StateFlow<List<JournalEntry>> = _results.asStateFlow()
 
@@ -73,8 +78,17 @@ class JournalSearchViewModel(
         runQuery()
     }
 
+    fun openEditor() {
+        _isEditing.value = true
+    }
+
+    fun closeEditor() {
+        _isEditing.value = false
+    }
+
     fun submitQuery(raw: String) {
         _query.value = raw.trim()
+        _isEditing.value = false
         runQuery()
     }
 
@@ -103,9 +117,25 @@ class JournalSearchScreen(
 ) : LightScreen<Unit, JournalSearchViewModel>(sealedActivity) {
 
     private val repository = JournalRepository.open(lightContext)
+    private val isForegroundFlow = MutableStateFlow(true)
 
     override val viewModelClass: Class<JournalSearchViewModel>
         get() = JournalSearchViewModel::class.java
+
+    override fun willShow() {
+        super.willShow()
+        isForegroundFlow.value = true
+    }
+
+    override fun willHide() {
+        isForegroundFlow.value = false
+        super.willHide()
+    }
+
+    override fun onAppPause() {
+        isForegroundFlow.value = false
+        super.onAppPause()
+    }
 
     override fun createViewModel(): JournalSearchViewModel {
         ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
@@ -126,7 +156,12 @@ class JournalSearchScreen(
         val themeColors by LightThemeController.colors.collectAsState()
         val query by viewModel.query.collectAsState()
         val filter by viewModel.filter.collectAsState()
+        val isEditing by viewModel.isEditing.collectAsState()
         val results by viewModel.results.collectAsState()
+        val isForeground by isForegroundFlow.collectAsState()
+
+        val textFieldState = rememberTextFieldState(query)
+        val keyboardOptionsFlow = rememberKeyboardOptions()
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -138,43 +173,48 @@ class JournalSearchScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(bg)
-                    .swipeToBack { goBack() },
+                    .then(if (!isEditing) Modifier.swipeToBack { goBack() } else Modifier),
             ) {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    LightTopBar(
-                        leftButton = LightBarButton.LightIcon(
-                            icon = LightIcons.BACK,
-                            onClick = { goBack() },
-                        ),
-                        center = LightTopBarCenter.Text("Search"),
-                        modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
+                if (isEditing) {
+                    JournalCenteredInputComposer(
+                        title = "Search",
+                        state = textFieldState,
+                        keyboardOptionsFlow = keyboardOptionsFlow,
+                        vibrator = sealedActivity.vibrator,
+                        submitLabel = "Search",
+                        placeholder = "Words, tags, location\u2026",
+                        onSubmit = { text -> viewModel.submitQuery(text) },
+                        onBack = { viewModel.closeEditor() },
+                        editorKey = "journal-search",
+                        isForeground = isForeground,
                     )
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = sidePad, vertical = 4.dp),
-                    ) {
-                        LightTextField(
-                            label = "",
-                            value = query,
-                            placeholder = "Search entries…",
-                            onClick = {
-                                editText(
-                                    title = "Search",
-                                    text = query,
-                                    singleLine = true,
-                                    autoCapitalize = false,
-                                    submitIcon = LightIcons.SEARCH,
-                                ) { result ->
-                                    if (result is LightTextEditResult.Submitted) {
-                                        viewModel.submitQuery(result.text)
-                                    }
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
+                } else {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        LightTopBar(
+                            leftButton = LightBarButton.LightIcon(
+                                icon = LightIcons.BACK,
+                                onClick = { goBack() },
+                            ),
+                            center = LightTopBarCenter.Text("Search"),
+                            modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                         )
-                    }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = sidePad, vertical = 4.dp),
+                        ) {
+                            LightTextField(
+                                label = "",
+                                value = query,
+                                placeholder = "Search entries…",
+                                onClick = {
+                                    textFieldState.setTextAndPlaceCursorAtEnd(query)
+                                    viewModel.openEditor()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
 
                     Row(
                         modifier = Modifier
@@ -222,6 +262,7 @@ class JournalSearchScreen(
                         }
                         Spacer(modifier = Modifier.height(16.dp))
                     }
+                }
                 }
             }
         }
