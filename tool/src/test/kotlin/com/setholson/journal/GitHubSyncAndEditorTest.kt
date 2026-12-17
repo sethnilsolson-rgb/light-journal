@@ -136,4 +136,15 @@ class GitHubSyncAndEditorTest {
         assertFalse(p1 == p2)
         assertTrue(p2.endsWith("-e11.md"))
     }
+
+    @Test
+    fun stepCursorPosition_movesCleanlyAcrossLettersBoundariesAndSurrogatePairs() {
+        val text = "Hi \uD83D\uDE0A!" // H(0) i(1) ' '(2) emoji(3..4) !(5), len = 6
+        assertEquals(5, com.setholson.journal.ui.stepCursorPosition(text, 6, -1))
+        assertEquals(3, com.setholson.journal.ui.stepCursorPosition(text, 5, -1)) // jumps whole emoji
+        assertEquals(2, com.setholson.journal.ui.stepCursorPosition(text, 3, -1))
+        assertEquals(0, com.setholson.journal.ui.stepCursorPosition(text, 2, -10)) // clamps at 0
+        assertEquals(5, com.setholson.journal.ui.stepCursorPosition(text, 3, 1)) // jumps whole emoji forward
+        assertEquals(6, com.setholson.journal.ui.stepCursorPosition(text, 5, 10)) // clamps at end
+    }
 }

@@ -22,6 +22,7 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.delete
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -237,6 +238,95 @@ private fun deleteWordCount(value: CharSequence): Int {
     return value.length - if (lastSpace >= 0) lastSpace + 1 else 0
 }
 
+/**
+ * Computes the next cursor offset when stepping [delta] characters left (< 0) or right (> 0),
+ * respecting UTF-16 surrogate pairs so emoji/symbols move atomically without splitting surrogates.
+ */
+internal fun stepCursorPosition(text: CharSequence, currentPos: Int, delta: Int): Int {
+    var pos = currentPos.coerceIn(0, text.length)
+    val steps = abs(delta)
+    if (delta < 0) {
+        repeat(steps) {
+            if (pos <= 0) return 0
+            pos -= if (pos >= 2 && Character.isLowSurrogate(text[pos - 1]) && Character.isHighSurrogate(text[pos - 2])) 2 else 1
+        }
+    } else if (delta > 0) {
+        repeat(steps) {
+            if (pos >= text.length) return text.length
+            pos += if (pos + 1 < text.length && Character.isHighSurrogate(text[pos]) && Character.isLowSurrogate(text[pos + 1])) 2 else 1
+        }
+    }
+    return pos.coerceIn(0, text.length)
+}
+
+/**
+ * Active text composer rotary-wheel controller: whenever any Journal text editor is on screen,
+ * turning the Light Phone III wheel steps the cursor smoothly letter-by-letter (UP = left/back,
+ * DOWN = right/forward) while consuming keyUp/keyMultiple so system brightness never shifts.
+ */
+internal object JournalComposerWheelController {
+    private data class Binding(
+        val state: TextFieldState,
+        val onHaptic: () -> Unit,
+        val onSyncCaps: () -> Unit,
+    )
+
+    @Volatile
+    private var activeBinding: Binding? = null
+
+    fun attach(state: TextFieldState, onHaptic: () -> Unit, onSyncCaps: () -> Unit) {
+        activeBinding = Binding(state = state, onHaptic = onHaptic, onSyncCaps = onSyncCaps)
+    }
+
+    fun detach(state: TextFieldState) {
+        if (activeBinding?.state === state) {
+            activeBinding = null
+        }
+    }
+
+    val isActive: Boolean get() = activeBinding != null
+
+    fun moveCursor(delta: Int): Boolean {
+        val binding = activeBinding ?: return false
+        if (delta == 0) return true
+        val state = binding.state
+        val before = state.selection.min.coerceIn(0, state.text.length)
+        val after = stepCursorPosition(state.text, before, delta)
+        if (after != before || !state.selection.collapsed) {
+            state.edit {
+                selection = TextRange(after)
+            }
+            binding.onSyncCaps()
+            binding.onHaptic()
+        }
+        return true
+    }
+
+    fun handleKeyDown(keyCode: Int): Boolean {
+        if (activeBinding == null) return false
+        return when (keyCode) {
+            LIGHT_KEYCODE_ROTARY_TURN_UP -> moveCursor(-1)
+            LIGHT_KEYCODE_ROTARY_TURN_DOWN -> moveCursor(1)
+            else -> false
+        }
+    }
+
+    fun handleKeyMultiple(keyCode: Int, repeatCount: Int): Boolean {
+        if (activeBinding == null) return false
+        val count = repeatCount.coerceAtLeast(1)
+        return when (keyCode) {
+            LIGHT_KEYCODE_ROTARY_TURN_UP -> moveCursor(-count)
+            LIGHT_KEYCODE_ROTARY_TURN_DOWN -> moveCursor(count)
+            else -> false
+        }
+    }
+
+    fun handleKeyUp(keyCode: Int): Boolean {
+        if (activeBinding == null) return false
+        return keyCode == LIGHT_KEYCODE_ROTARY_TURN_UP || keyCode == LIGHT_KEYCODE_ROTARY_TURN_DOWN
+    }
+}
+
 @Composable
 internal fun rememberJournalKeyboardViewModel(
     state: TextFieldState,
@@ -253,7 +343,7 @@ internal fun rememberJournalKeyboardViewModel(
     val currentOnHaptic by rememberUpdatedState {
         if (hapticsEnabled) runCatching { vibrator.click() }
     }
-    return remember(editorKey, state, singleLine, autoCapitalize) {
+    val viewModel = remember(editorKey, state, singleLine, autoCapitalize) {
         var vmRef: EnQwertyLp3KeyboardViewModel<Unit>? = null
         val callback = JournalKeyboardCallback(
             state = state,
@@ -281,6 +371,23 @@ internal fun rememberJournalKeyboardViewModel(
             }
         }
     }
+
+    DisposableEffect(state, viewModel, autoCapitalize) {
+        JournalComposerWheelController.attach(
+            state = state,
+            onHaptic = { currentOnHaptic() },
+            onSyncCaps = {
+                if (autoCapitalize) {
+                    viewModel.setCapsMode(shouldAutoCapitalize(state.text, state.selection.min))
+                }
+            },
+        )
+        onDispose {
+            JournalComposerWheelController.detach(state)
+        }
+    }
+
+    return viewModel
 }
 
 /**

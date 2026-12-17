@@ -840,13 +840,25 @@ class EntryEditorScreen(
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
-        if (isWheelButtonKey(keyCode)) true else super.onKeyDown(keyCode, event)
+        when {
+            JournalComposerWheelController.handleKeyDown(keyCode) -> true
+            isWheelButtonKey(keyCode) -> true
+            else -> super.onKeyDown(keyCode, event)
+        }
 
     override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean =
-        if (isWheelButtonKey(keyCode)) true else super.onKeyMultiple(keyCode, repeatCount, event)
+        when {
+            JournalComposerWheelController.handleKeyMultiple(keyCode, repeatCount) -> true
+            isWheelButtonKey(keyCode) -> true
+            else -> super.onKeyMultiple(keyCode, repeatCount, event)
+        }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
-        if (isWheelButtonKey(keyCode)) true else super.onKeyUp(keyCode, event)
+        when {
+            JournalComposerWheelController.handleKeyUp(keyCode) -> true
+            isWheelButtonKey(keyCode) -> true
+            else -> super.onKeyUp(keyCode, event)
+        }
 
     override fun createViewModel(): EntryEditorViewModel {
         ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
