@@ -20,11 +20,21 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 
 const val JOURNAL_EXPORT_JOB_KEY = "export-backup"
 const val JOURNAL_REPAIR_JOB_KEY = "repair-journal"
+
+data class JournalDashboardStatus(
+    val entryCount: Int = 0,
+    val photoCount: Int = 0,
+    val audioCount: Int = 0,
+    val totalMediaBytes: Long = 0L,
+    val lastSyncedEpochMs: Long? = null,
+    val hasPendingImport: Boolean = false,
+)
 
 data class UsbImportSummary(
     val entriesImported: Int = 0,
@@ -36,10 +46,19 @@ data class UsbImportSummary(
 ) {
     val anythingImported: Boolean
         get() = entriesImported > 0 || entriesRepaired > 0 || photosQueuedForOcr > 0 || filesProcessed > 0
+
+    operator fun plus(other: UsbImportSummary): UsbImportSummary = UsbImportSummary(
+        entriesImported = entriesImported + other.entriesImported,
+        entriesRepaired = entriesRepaired + other.entriesRepaired,
+        photosImported = photosImported + other.photosImported,
+        audioImported = audioImported + other.audioImported,
+        photosQueuedForOcr = photosQueuedForOcr + other.photosQueuedForOcr,
+        filesProcessed = filesProcessed + other.filesProcessed,
+    )
 }
 
 /**
- * Coordinates LightOS USB Dashboard (`tool-manager-provider`) import, backup mirroring,
+ * Coordinates Light Phone Dashboard (`tool-manager-provider`) import, backup mirroring,
  * and LightOS Cloud Backup exposure under `files/shared/`.
  *
  * Shared directory layout:
@@ -49,6 +68,10 @@ data class UsbImportSummary(
  *                             `Journal.md`, `photos/`, and `audio/` (`canBeBackedUp = true`).
  */
 object JournalUsbSync {
+    const val BACKUP_JSON_NAME = "LightJournal-Backup.json"
+    const val BACKUP_MD_NAME = "Journal.md"
+    internal const val MIRROR_META_NAME = "journal_backup_mirror.meta"
+
     private val importMutex = Mutex()
     private val mirrorMutex = Mutex()
 
@@ -61,31 +84,174 @@ object JournalUsbSync {
     fun entriesBackupDir(filesDir: File): File =
         File(sharedRoot(filesDir), "entries").apply { if (!exists()) mkdirs() }
 
+    fun mirrorMetaFile(filesDir: File): File = File(filesDir, MIRROR_META_NAME)
+
+    internal fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+
+    fun hasExternalMirrorUpdate(filesDir: File): Boolean {
+        val mirrorJson = File(entriesBackupDir(filesDir), BACKUP_JSON_NAME)
+        if (!mirrorJson.isFile || mirrorJson.length() == 0L) return false
+        val expectedHash = runCatching {
+            mirrorMetaFile(filesDir).takeIf { it.isFile }?.readText(Charsets.UTF_8)?.trim()
+        }.getOrNull()
+        val actualHash = runCatching { sha256Hex(mirrorJson.readBytes()) }.getOrNull() ?: return false
+        return expectedHash == null || expectedHash != actualHash
+    }
+
+    fun cleanOldExportZips(filesDir: File, exportSubdir: String) {
+        val dir = File(sharedRoot(filesDir), exportSubdir)
+        if (!dir.isDirectory) return
+        dir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".zip", ignoreCase = true) }
+            ?.forEach { runCatching { it.delete() } }
+    }
+
+    /**
+     * Restores `files/shared/entries/LightJournal-Backup.json` (plus any restored `photos/` and
+     * `audio/`) when it differs from our internal SHA-256 baseline — for example after a LightOS
+     * Cloud Backup restore on a fresh device or a direct replacement via Light Phone Dashboard.
+     */
+    suspend fun restoreFromEntriesMirrorIfNeeded(repository: JournalRepository): UsbImportSummary =
+        withContext(Dispatchers.IO) {
+            importMutex.withLock {
+                val filesDir = repository.rootFilesDir
+                if (!hasExternalMirrorUpdate(filesDir)) return@withLock UsbImportSummary()
+                val backupDir = entriesBackupDir(filesDir)
+                val mirrorJson = File(backupDir, BACKUP_JSON_NAME)
+                val raw = runCatching { mirrorJson.readText(Charsets.UTF_8) }.getOrNull()
+                    ?: return@withLock UsbImportSummary()
+
+                val availablePhotoMap = mutableMapOf<String, String>()
+                val availableAudioMap = mutableMapOf<String, String>()
+                var photosRestored = 0
+                var audioRestored = 0
+
+                File(backupDir, "photos").takeIf { it.isDirectory }
+                    ?.listFiles()
+                    ?.filter { it.isFile && !it.name.startsWith(".") }
+                    ?.forEach { photo ->
+                        runCatching {
+                            val lower = photo.name.lowercase(Locale.US)
+                            val savedName = JournalImportParser.writeOrReuseMediaBytes(
+                                bytes = photo.readBytes(),
+                                originalFileName = photo.name,
+                                targetDir = repository.photosDir,
+                                fallbackPrefix = "cloud_photo",
+                                defaultExt = lower.substringAfterLast('.', "jpg"),
+                            )
+                            availablePhotoMap[lower] = savedName
+                            availablePhotoMap["photos/$lower"] = savedName
+                            availablePhotoMap[lower.substringBeforeLast('.')] = savedName
+                            photosRestored++
+                        }
+                    }
+
+                File(backupDir, "audio").takeIf { it.isDirectory }
+                    ?.listFiles()
+                    ?.filter { it.isFile && !it.name.startsWith(".") }
+                    ?.forEach { audio ->
+                        runCatching {
+                            val lower = audio.name.lowercase(Locale.US)
+                            val savedName = JournalImportParser.writeOrReuseMediaBytes(
+                                bytes = audio.readBytes(),
+                                originalFileName = audio.name,
+                                targetDir = repository.audioDir,
+                                fallbackPrefix = "cloud_audio",
+                                defaultExt = lower.substringAfterLast('.', "m4a"),
+                            )
+                            availableAudioMap[lower] = savedName
+                            availableAudioMap["audio/$lower"] = savedName
+                            availableAudioMap[lower.substringBeforeLast('.')] = savedName
+                            audioRestored++
+                        }
+                    }
+
+                val useCelsius = runCatching { repository.getSettings().useCelsius }.getOrDefault(false)
+                val report = runCatching {
+                    val batch = JournalImportParser.parseDayOneJson(
+                        rawJson = raw,
+                        availablePhotoMap = availablePhotoMap,
+                        useCelsius = useCelsius,
+                        availableAudioMap = availableAudioMap,
+                        existingPhotosDir = repository.photosDir,
+                        existingAudioDir = repository.audioDir,
+                    )
+                    repository.importBatch(batch)
+                }.getOrNull() ?: return@withLock UsbImportSummary()
+
+                UsbImportSummary(
+                    entriesImported = report.entriesImported,
+                    entriesRepaired = report.entriesRepaired,
+                    photosImported = photosRestored,
+                    audioImported = audioRestored,
+                    filesProcessed = if (report.entriesImported > 0 || report.entriesRepaired > 0) 1 else 0,
+                )
+            }
+        }
+
     /**
      * Mirrors all journal entries (`LightJournal-Backup.json` + `Journal.md`) plus referenced
-     * photos and voice memos into `files/shared/entries/` so they are browsable via USB
+     * photos and voice memos into `files/shared/entries/` so they are browsable via Light Phone
      * Dashboard and automatically included in LightOS Cloud Backups.
      */
     suspend fun syncSharedBackupMirror(repository: JournalRepository) = withContext(Dispatchers.IO) {
+        if (hasExternalMirrorUpdate(repository.rootFilesDir)) {
+            restoreFromEntriesMirrorIfNeeded(repository)
+        }
+        writeMirrorFilesInternal(repository)
+    }
+
+    private suspend fun writeMirrorFilesInternal(repository: JournalRepository) {
         mirrorMutex.withLock {
             runCatching {
                 val backupDir = entriesBackupDir(repository.rootFilesDir)
                 val entries = repository.getAllEntries()
+                val jsonBytes = JournalImportParser.exportBackupJson(entries).toByteArray(Charsets.UTF_8)
 
+                writeAtomically(File(backupDir, BACKUP_JSON_NAME), jsonBytes)
                 writeAtomically(
-                    File(backupDir, "LightJournal-Backup.json"),
-                    JournalImportParser.exportBackupJson(entries).toByteArray(Charsets.UTF_8),
-                )
-                writeAtomically(
-                    File(backupDir, "Journal.md"),
+                    File(backupDir, BACKUP_MD_NAME),
                     JournalImportParser.exportMarkdown(entries).toByteArray(Charsets.UTF_8),
                 )
 
                 syncMediaDirectory(repository.photosDir, File(backupDir, "photos"))
                 syncMediaDirectory(repository.audioDir, File(backupDir, "audio"))
+                writeAtomically(
+                    mirrorMetaFile(repository.rootFilesDir),
+                    sha256Hex(jsonBytes).toByteArray(Charsets.UTF_8),
+                )
             }
         }
     }
+
+    suspend fun syncWithDashboard(repository: JournalRepository): UsbImportSummary =
+        withContext(Dispatchers.IO) {
+            val mirrorRestored = restoreFromEntriesMirrorIfNeeded(repository)
+            val importRestored = processUsbImportFolder(repository)
+            writeMirrorFilesInternal(repository)
+            mirrorRestored + importRestored
+        }
+
+    suspend fun getDashboardStatus(repository: JournalRepository): JournalDashboardStatus =
+        withContext(Dispatchers.IO) {
+            val summary = repository.getBackupSummary()
+            val filesDir = repository.rootFilesDir
+            val mirrorFile = File(entriesBackupDir(filesDir), BACKUP_JSON_NAME)
+            val lastSynced = mirrorFile.takeIf { it.isFile && it.length() > 0L }?.lastModified()
+            val hasDropFiles = importDir(filesDir).walkTopDown()
+                .any { it.isFile && !it.name.startsWith(".") && !it.path.contains("__MACOSX") }
+            JournalDashboardStatus(
+                entryCount = summary.entryCount,
+                photoCount = summary.photoCount,
+                audioCount = summary.audioCount,
+                totalMediaBytes = summary.totalMediaBytes,
+                lastSyncedEpochMs = lastSynced,
+                hasPendingImport = hasDropFiles || hasExternalMirrorUpdate(filesDir),
+            )
+        }
 
     /**
      * Processes any files dropped into `files/shared/import/` over USB Dashboard.
@@ -508,6 +674,7 @@ object JournalUsbSync {
 @LightJob(JOURNAL_EXPORT_JOB_KEY)
 val journalExportBackupJob: LightJobHandler = { ctx, _ ->
     val repo = JournalRepository.open(ctx)
+    JournalUsbSync.syncWithDashboard(repo)
     val entries = repo.getAllEntries()
     val dateStamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(System.currentTimeMillis())
     val fileName = "LightJournal-FullBackup-$dateStamp.zip"
@@ -519,6 +686,7 @@ val journalExportBackupJob: LightJobHandler = { ctx, _ ->
             audioDir = repo.audioDir,
             outputFile = tempZip,
         )
+        JournalUsbSync.cleanOldExportZips(ctx.filesDir, JOURNAL_EXPORT_JOB_KEY)
         ctx.fileShare.writeStream("$JOURNAL_EXPORT_JOB_KEY/$fileName") { out ->
             FileInputStream(tempZip).use { it.copyTo(out) }
         }
@@ -534,8 +702,9 @@ val journalExportBackupJob: LightJobHandler = { ctx, _ ->
 @LightJob(JOURNAL_REPAIR_JOB_KEY)
 val journalRepairJob: LightJobHandler = { ctx, _ ->
     val repo = JournalRepository.open(ctx)
-    JournalUsbSync.processUsbImportFolder(repo)
+    JournalUsbSync.syncWithDashboard(repo)
     val report = repo.repairAndCleanImportedJournal()
+    JournalUsbSync.syncSharedBackupMirror(repo)
     LightJobResult.Success(
         outputFilePath = null,
         message = report.toSummaryLine(),
@@ -552,24 +721,26 @@ object JournalEntryPoint : LightEntryPoint {
         roots = listOf(
             ClientLeafNode(
                 FileBrowserSpec(
-                    label = "Import (Drop Backup .zip, Folder, Day One, Notes, Audio)",
-                    path = "import",
+                    label = "Journal Backup (Auto-Synced)",
+                    path = "entries",
+                    headerText = "Automatically updated JSON & Markdown backup of all journal entries, photos, and voice memos. Included in LightOS Cloud Backups — browse or download anytime from the Light Phone Dashboard.",
                 ),
-                canBeBackedUp = false,
+                canBeBackedUp = true,
             ),
             ClientLeafNode(
                 FileBrowserSpec(
-                    label = "Journal Backup (Entries & Media)",
-                    path = "entries",
+                    label = "Restore / Import Backup",
+                    path = "import",
+                    headerText = "Upload a Light Journal backup (.zip or unzipped folder), Day One export (.zip/.json), Markdown/text notes, voice memos, or notebook photos from the Light Phone Dashboard (duplicates are skipped automatically).",
                 ),
-                canBeBackedUp = true,
+                canBeBackedUp = false,
             ),
             ClientLeafNode(
                 JobSpec(
                     label = "Export Full Backup (.zip)",
                     path = JOURNAL_EXPORT_JOB_KEY,
-                    headerText = "Packages all journal entries (JSON + Markdown), photos, and voice memos into a single .zip file ready to download over USB.",
-                    buttonText = "Create Backup ZIP",
+                    headerText = "Packages all journal entries (JSON + Markdown), photos, and voice memos into a single .zip ready to download from the Light Phone Dashboard.",
+                    buttonText = "Export Backup ZIP",
                 ),
             ),
             ClientLeafNode(
@@ -586,7 +757,7 @@ object JournalEntryPoint : LightEntryPoint {
     override suspend fun onToolManagerDataUpdate() {
         super.onToolManagerDataUpdate()
         JournalRepository.peekInstance()?.let { repo ->
-            JournalUsbSync.processUsbImportFolder(repo)
+            JournalUsbSync.syncWithDashboard(repo)
         }
         _usbUpdateCount.value = System.currentTimeMillis()
     }

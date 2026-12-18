@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.BackupSummary
+import com.setholson.journal.data.JournalDashboardStatus
 import com.setholson.journal.data.JournalEntryPoint
 import com.setholson.journal.data.JournalGitHubSync
 import com.setholson.journal.data.JournalRepository
@@ -131,6 +132,12 @@ class ImportExportViewModel(
     val pendingTranscriptions: StateFlow<List<PendingTranscription>> = PhotoTranscriptionQueue.items
     val isQueueProcessing: StateFlow<Boolean> = PhotoTranscriptionQueue.isProcessing
 
+    private val _dashboardStatus = MutableStateFlow(JournalDashboardStatus())
+    val dashboardStatus: StateFlow<JournalDashboardStatus> = _dashboardStatus.asStateFlow()
+
+    private val _isDashboardSyncing = MutableStateFlow(false)
+    val isDashboardSyncing: StateFlow<Boolean> = _isDashboardSyncing.asStateFlow()
+
     private var usbListenerStarted = false
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
@@ -142,14 +149,14 @@ class ImportExportViewModel(
                 JournalEntryPoint.usbUpdateCount.collect { tick ->
                     if (tick > 0L) {
                         _backupSummary.value = repository.getBackupSummary()
-                        _status.value = "Updated from USB Dashboard."
+                        _dashboardStatus.value = JournalUsbSync.getDashboardStatus(repository)
+                        _status.value = "Updated from Light Phone Dashboard."
                     }
                 }
             }
         }
         viewModelScope.launch {
-            val usb = JournalUsbSync.processUsbImportFolder(repository)
-            JournalUsbSync.syncSharedBackupMirror(repository)
+            val usb = JournalUsbSync.syncWithDashboard(repository)
             if (usb.anythingImported) {
                 val parts = buildList {
                     if (usb.entriesImported > 0) add("${usb.entriesImported} entries")
@@ -157,13 +164,39 @@ class ImportExportViewModel(
                     if (usb.photosQueuedForOcr > 0) add("${usb.photosQueuedForOcr} OCR photo(s)")
                 }.joinToString(", ")
                 if (parts.isNotEmpty()) {
-                    _status.value = "USB import: $parts"
+                    _status.value = "Dashboard import: $parts"
                 }
             }
             val currentSettings = repository.getSettings()
             _settings.value = currentSettings
             _hasTranscriptionKey.value = TranscriptionService.isConfigured(currentSettings)
             _backupSummary.value = repository.getBackupSummary()
+            _dashboardStatus.value = JournalUsbSync.getDashboardStatus(repository)
+        }
+    }
+
+    fun syncDashboardNow() {
+        if (_isDashboardSyncing.value) return
+        viewModelScope.launch {
+            _isDashboardSyncing.value = true
+            try {
+                val usb = JournalUsbSync.syncWithDashboard(repository)
+                _backupSummary.value = repository.getBackupSummary()
+                val dash = JournalUsbSync.getDashboardStatus(repository)
+                _dashboardStatus.value = dash
+                _status.value = if (usb.anythingImported) {
+                    val parts = buildList {
+                        if (usb.entriesImported > 0) add("${usb.entriesImported} entries")
+                        if (usb.entriesRepaired > 0) add("${usb.entriesRepaired} relinked")
+                        if (usb.photosQueuedForOcr > 0) add("${usb.photosQueuedForOcr} OCR photo(s)")
+                    }.joinToString(", ")
+                    if (parts.isNotEmpty()) "Restored from Dashboard: $parts" else "Dashboard backup synced."
+                } else {
+                    "Synced ${dash.entryCount} entries for Light Phone Dashboard."
+                }
+            } finally {
+                _isDashboardSyncing.value = false
+            }
         }
     }
 
@@ -489,6 +522,8 @@ class ImportExportScreen(
         }
         val hasTranscriptionKey by viewModel.hasTranscriptionKey.collectAsState()
         val backupSummary by viewModel.backupSummary.collectAsState()
+        val dashboardStatus by viewModel.dashboardStatus.collectAsState()
+        val isDashboardSyncing by viewModel.isDashboardSyncing.collectAsState()
         val settings by viewModel.settings.collectAsState()
         val isGitHubSyncing by viewModel.isGitHubSyncing.collectAsState()
         val isRepairing by viewModel.isRepairing.collectAsState()
@@ -612,6 +647,78 @@ class ImportExportScreen(
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = bg,
+                                )
+                            }
+                        }
+
+                        LightText(
+                            text = "LIGHT PHONE DASHBOARD & CLOUD BACKUP",
+                            variant = LightTextVariant.Detail,
+                            lighten = true,
+                            modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
+                        )
+
+                        val dashMediaMb = String.format(
+                            java.util.Locale.US,
+                            "%.1f MB",
+                            dashboardStatus.totalMediaBytes / (1024.0 * 1024.0),
+                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = sidePad, bottom = 14.dp)
+                                .border(
+                                    1.dp,
+                                    content.copy(alpha = if (dashboardStatus.hasPendingImport) 0.9f else 0.45f),
+                                    RoundedCornerShape(6.dp),
+                                )
+                                .padding(12.dp),
+                        ) {
+                            val syncedDetail = buildString {
+                                append("${dashboardStatus.entryCount} entries · ${dashboardStatus.photoCount} photos · ${dashboardStatus.audioCount} memos ($dashMediaMb)")
+                                if (dashboardStatus.hasPendingImport) {
+                                    append(" · Import ready")
+                                } else {
+                                    dashboardStatus.lastSyncedEpochMs?.let { ts ->
+                                        val fmt = java.text.SimpleDateFormat("MMM d, h:mm a", java.util.Locale.US)
+                                        append(" · Synced ${fmt.format(java.util.Date(ts))}")
+                                    }
+                                }
+                            }
+                            LightText(
+                                text = syncedDetail,
+                                variant = LightTextVariant.Detail,
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            LightText(
+                                text = "Open Light Phone Dashboard (Tool Manager → Journal) to export a full .zip backup, browse entries & media, or upload a backup into Restore / Import. Automatically included in LightOS Cloud Backups.",
+                                variant = LightTextVariant.Detail,
+                                lighten = true,
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (dashboardStatus.hasPendingImport) {
+                                            Modifier.background(content, RoundedCornerShape(5.dp))
+                                        } else {
+                                            Modifier.border(1.dp, content.copy(alpha = 0.7f), RoundedCornerShape(5.dp))
+                                        },
+                                    )
+                                    .lightClickable { viewModel.syncDashboardNow() }
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = when {
+                                        isDashboardSyncing -> "Syncing…"
+                                        dashboardStatus.hasPendingImport -> "Import Now"
+                                        else -> "Sync Dashboard Backup"
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (dashboardStatus.hasPendingImport) bg else content,
                                 )
                             }
                         }
@@ -834,27 +941,6 @@ class ImportExportScreen(
                         }
 
                         Spacer(modifier = Modifier.height(14.dp))
-                        LightText(
-                            text = "USB DASHBOARD & CLOUD BACKUP",
-                            variant = LightTextVariant.Detail,
-                            lighten = true,
-                            modifier = Modifier.padding(end = sidePad, bottom = 6.dp),
-                        )
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(end = sidePad, bottom = 14.dp)
-                                .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-                                .padding(10.dp),
-                        ) {
-                            LightText(
-                                text = "Plug into your computer and open the Light Dashboard: drop a backup .zip OR unzipped backup folder into Import, browse Journal Backup, or click Create Backup ZIP.",
-                                variant = LightTextVariant.Detail,
-                                lighten = true,
-                            )
-                        }
-
                         LightText(
                             text = "REPAIR & CLEAN UP IMPORTS",
                             variant = LightTextVariant.Detail,

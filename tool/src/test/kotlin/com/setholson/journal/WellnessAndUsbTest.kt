@@ -53,15 +53,15 @@ class WellnessAndUsbTest {
         val browsers = leaves.mapNotNull { it.spec as? FileBrowserSpec }
         val jobs = leaves.mapNotNull { it.spec as? JobSpec }
 
-        assertTrue(browsers.any { it.path == "import" })
-        assertTrue(browsers.any { it.path == "entries" })
+        assertTrue(browsers.any { it.path == "import" && !it.headerText.isNullOrBlank() })
+        assertTrue(browsers.any { it.path == "entries" && !it.headerText.isNullOrBlank() })
         assertTrue(leaves.any { (it.spec as? FileBrowserSpec)?.path == "entries" && it.canBeBackedUp })
-        assertTrue(jobs.any { it.path == JOURNAL_EXPORT_JOB_KEY })
-        assertTrue(jobs.any { it.path == JOURNAL_REPAIR_JOB_KEY })
+        assertTrue(jobs.any { it.path == JOURNAL_EXPORT_JOB_KEY && !it.headerText.isNullOrBlank() })
+        assertTrue(jobs.any { it.path == JOURNAL_REPAIR_JOB_KEY && !it.headerText.isNullOrBlank() })
     }
 
     @Test
-    fun usbSharedDirectoriesResolveUnderFilesShared() {
+    fun usbSharedDirectoriesAndCloudBackupMirrorDetectionWork() {
         val tmp = createTempDirectory("journal-usb-test").toFile()
         try {
             val importDir = JournalUsbSync.importDir(tmp)
@@ -70,6 +70,29 @@ class WellnessAndUsbTest {
             assertTrue(entriesDir.isDirectory)
             assertEquals(File(File(tmp, "shared"), "import").canonicalPath, importDir.canonicalPath)
             assertEquals(File(File(tmp, "shared"), "entries").canonicalPath, entriesDir.canonicalPath)
+
+            // Fresh install with no mirror yet -> false
+            assertTrue(!JournalUsbSync.hasExternalMirrorUpdate(tmp))
+
+            // Cloud Backup restore without internal mirror meta -> detected!
+            val mirrorJson = File(entriesDir, JournalUsbSync.BACKUP_JSON_NAME)
+            val payload = """{"entries":[]}""".toByteArray(Charsets.UTF_8)
+            mirrorJson.writeBytes(payload)
+            assertTrue(JournalUsbSync.hasExternalMirrorUpdate(tmp))
+
+            // Recording baseline SHA-256 clears flag
+            JournalUsbSync.mirrorMetaFile(tmp).writeText(JournalUsbSync.sha256Hex(payload), Charsets.UTF_8)
+            assertTrue(!JournalUsbSync.hasExternalMirrorUpdate(tmp))
+
+            // External Dashboard update re-triggers detection
+            mirrorJson.writeBytes("""{"entries":[{"text":"hello"}]}""".toByteArray(Charsets.UTF_8))
+            assertTrue(JournalUsbSync.hasExternalMirrorUpdate(tmp))
+
+            // Stale export zip cleanup removes old archives
+            val exportDir = File(JournalUsbSync.sharedRoot(tmp), JOURNAL_EXPORT_JOB_KEY).apply { mkdirs() }
+            val oldZip = File(exportDir, "LightJournal-FullBackup-2026-01-01.zip").apply { writeText("old") }
+            JournalUsbSync.cleanOldExportZips(tmp, JOURNAL_EXPORT_JOB_KEY)
+            assertTrue(!oldZip.exists())
         } finally {
             tmp.deleteRecursively()
         }

@@ -221,8 +221,7 @@ class HomeViewModel(
 
     fun refresh() {
         viewModelScope.launch {
-            JournalUsbSync.processUsbImportFolder(repository)
-            JournalUsbSync.syncSharedBackupMirror(repository)
+            JournalUsbSync.syncWithDashboard(repository)
             _entries.value = repository.getAllEntries()
             _onThisDay.value = repository.getOnThisDayEntries()
             val s = repository.getSettings()
