@@ -65,6 +65,7 @@ data class JournalSettings(
     val showStatsOnHome: Boolean = false,
     val showPromptOnHome: Boolean = false,
     val autoTagEntries: Boolean = true,
+    val wheelCursorEnabled: Boolean = true,
     val customTags: List<String> = emptyList(),
     val githubRepo: String = "",
     val githubBranch: String = "main",

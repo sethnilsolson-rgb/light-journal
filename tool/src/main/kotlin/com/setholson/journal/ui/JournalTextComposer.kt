@@ -1,9 +1,11 @@
 package com.setholson.journal.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,10 +26,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -44,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import com.setholson.journal.data.JournalRepository
 import com.thelightphone.lp3Keyboard.ui.KeyboardOptions
 import com.thelightphone.lp3Keyboard.ui.LayoutOptions
 import com.thelightphone.lp3Keyboard.ui.SpecialKey
@@ -63,8 +68,12 @@ import com.thelightphone.sdk.ui.LocalHapticsEnabled
 import com.thelightphone.sdk.ui.designVerticalPxToSp
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.keyboard.LightEmbeddedLp3Keyboard
+import com.thelightphone.sdk.ui.lightClickable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -124,10 +133,12 @@ private class JournalKeyboardCallback(
 
     override fun onKeyPressed(code: Int) {
         onHaptic()
+        JournalComposerWheelController.onTypingActivity()
     }
 
     override fun onSpecialKeyPressed(key: SpecialKey) {
         onHaptic()
+        JournalComposerWheelController.onTypingActivity()
         if (key == SpecialKey.Space) {
             val now = System.currentTimeMillis()
             val pos = state.selection.min
@@ -260,9 +271,89 @@ internal fun stepCursorPosition(text: CharSequence, currentPos: Int, delta: Int)
 }
 
 /**
- * Active text composer rotary-wheel controller: whenever any Journal text editor is on screen,
+ * Detects repeated accidental micro-bumps of the side wheel while typing (1-2 ticks at a time
+ * interspersed with typing or pauses) while ignoring deliberate continuous cursor rolling (4+ ticks).
+ */
+internal class WheelAccidentalBumpDetector(
+    private val burstGapMs: Long = 850L,
+    private val maxBumpBurstTicks: Int = 2,
+    private val intentionalRollTicks: Int = 4,
+    private val windowMs: Long = 45_000L,
+    private val bumpThreshold: Int = 4,
+) {
+    private var currentBurstTicks: Int = 0
+    private var lastTickMs: Long = 0L
+    private val recentBumpTimestamps = ArrayDeque<Long>()
+    var dismissedForSession: Boolean = false
+        private set
+
+    private fun prune(nowMs: Long) {
+        val cutoff = nowMs - windowMs
+        while (recentBumpTimestamps.isNotEmpty() && recentBumpTimestamps.first() < cutoff) {
+            recentBumpTimestamps.removeFirst()
+        }
+    }
+
+    private fun finalizeActiveBurstIfSmall(nowMs: Long) {
+        if (currentBurstTicks in 1..maxBumpBurstTicks) {
+            recentBumpTimestamps.addLast(lastTickMs.takeIf { it > 0L } ?: nowMs)
+        }
+        currentBurstTicks = 0
+    }
+
+    /**
+     * Records [tickCount] rotary wheel ticks at [nowMs].
+     * Returns true when repeated isolated micro-bumps reach [bumpThreshold] within [windowMs].
+     */
+    fun onWheelTick(tickCount: Int, nowMs: Long): Boolean {
+        if (dismissedForSession) return false
+        val ticks = tickCount.coerceAtLeast(1)
+        if (currentBurstTicks > 0 && (nowMs - lastTickMs) > burstGapMs) {
+            finalizeActiveBurstIfSmall(nowMs)
+        }
+        currentBurstTicks += ticks
+        lastTickMs = nowMs
+        if (currentBurstTicks >= intentionalRollTicks) {
+            // Deliberate cursor scrolling clears accidental-bump suspicion
+            recentBumpTimestamps.clear()
+            return false
+        }
+        prune(nowMs)
+        return recentBumpTimestamps.size >= bumpThreshold
+    }
+
+    /**
+     * Called when the user types on the keyboard. If a tiny 1-2 tick wheel nudge just happened,
+     * immediately counts it as an accidental bump; returns true if [bumpThreshold] is reached.
+     */
+    fun onTypingActivity(nowMs: Long): Boolean {
+        if (dismissedForSession) return false
+        if (currentBurstTicks > 0) {
+            finalizeActiveBurstIfSmall(nowMs)
+            prune(nowMs)
+            return recentBumpTimestamps.size >= bumpThreshold
+        }
+        return false
+    }
+
+    fun dismissForSession() {
+        dismissedForSession = true
+        currentBurstTicks = 0
+        recentBumpTimestamps.clear()
+    }
+
+    fun reset() {
+        currentBurstTicks = 0
+        lastTickMs = 0L
+        recentBumpTimestamps.clear()
+    }
+}
+
+/**
+ * Active text composer rotary-wheel controller: when enabled and any Journal text editor is on screen,
  * turning the Light Phone III wheel steps the cursor smoothly letter-by-letter (UP = left/back,
  * DOWN = right/forward) while consuming keyUp/keyMultiple so system brightness never shifts.
+ * Also monitors for repeated accidental micro-bumps while typing and surfaces an inline toggle prompt.
  */
 internal object JournalComposerWheelController {
     private data class Binding(
@@ -274,6 +365,42 @@ internal object JournalComposerWheelController {
     @Volatile
     private var activeBinding: Binding? = null
 
+    @Volatile
+    private var enabled: Boolean = true
+
+    private val bumpLock = Any()
+    private val bumpDetector = WheelAccidentalBumpDetector()
+
+    private val _showBumpPrompt = MutableStateFlow(false)
+    val showBumpPrompt: StateFlow<Boolean> = _showBumpPrompt.asStateFlow()
+
+    fun setEnabled(isEnabled: Boolean) {
+        enabled = isEnabled
+        synchronized(bumpLock) {
+            bumpDetector.reset()
+        }
+        if (!isEnabled) {
+            _showBumpPrompt.value = false
+        }
+    }
+
+    fun dismissBumpPromptForSession() {
+        synchronized(bumpLock) {
+            bumpDetector.dismissForSession()
+        }
+        _showBumpPrompt.value = false
+    }
+
+    fun onTypingActivity() {
+        if (!enabled || activeBinding == null || _showBumpPrompt.value) return
+        val shouldPrompt = synchronized(bumpLock) {
+            bumpDetector.onTypingActivity(System.currentTimeMillis())
+        }
+        if (shouldPrompt) {
+            _showBumpPrompt.value = true
+        }
+    }
+
     fun attach(state: TextFieldState, onHaptic: () -> Unit, onSyncCaps: () -> Unit) {
         activeBinding = Binding(state = state, onHaptic = onHaptic, onSyncCaps = onSyncCaps)
     }
@@ -284,9 +411,10 @@ internal object JournalComposerWheelController {
         }
     }
 
-    val isActive: Boolean get() = activeBinding != null
+    val isActive: Boolean get() = enabled && activeBinding != null
 
     fun moveCursor(delta: Int): Boolean {
+        if (!enabled) return false
         val binding = activeBinding ?: return false
         if (delta == 0) return true
         val state = binding.state
@@ -299,11 +427,17 @@ internal object JournalComposerWheelController {
             binding.onSyncCaps()
             binding.onHaptic()
         }
+        val shouldPrompt = synchronized(bumpLock) {
+            bumpDetector.onWheelTick(abs(delta), System.currentTimeMillis())
+        }
+        if (shouldPrompt) {
+            _showBumpPrompt.value = true
+        }
         return true
     }
 
     fun handleKeyDown(keyCode: Int): Boolean {
-        if (activeBinding == null) return false
+        if (!enabled || activeBinding == null) return false
         return when (keyCode) {
             LIGHT_KEYCODE_ROTARY_TURN_UP -> moveCursor(-1)
             LIGHT_KEYCODE_ROTARY_TURN_DOWN -> moveCursor(1)
@@ -312,7 +446,7 @@ internal object JournalComposerWheelController {
     }
 
     fun handleKeyMultiple(keyCode: Int, repeatCount: Int): Boolean {
-        if (activeBinding == null) return false
+        if (!enabled || activeBinding == null) return false
         val count = repeatCount.coerceAtLeast(1)
         return when (keyCode) {
             LIGHT_KEYCODE_ROTARY_TURN_UP -> moveCursor(-count)
@@ -322,8 +456,62 @@ internal object JournalComposerWheelController {
     }
 
     fun handleKeyUp(keyCode: Int): Boolean {
-        if (activeBinding == null) return false
+        if (!enabled || activeBinding == null) return false
         return keyCode == LIGHT_KEYCODE_ROTARY_TURN_UP || keyCode == LIGHT_KEYCODE_ROTARY_TURN_DOWN
+    }
+}
+
+@Composable
+private fun WheelBumpQuickPromptBanner(
+    onTurnOff: () -> Unit,
+    onKeepOn: () -> Unit,
+) {
+    val content = LightThemeTokens.colors.content
+    val bg = LightThemeTokens.colors.background
+    Spacer(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(1.dp)
+            .background(content.copy(alpha = 0.25f)),
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(bg)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        LightText(
+            text = "Bumping the wheel?",
+            variant = LightTextVariant.Superfine,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Box(
+            modifier = Modifier
+                .background(content, RoundedCornerShape(4.dp))
+                .lightClickable(onClick = onTurnOff)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        ) {
+            BasicText(
+                text = "Turn Off",
+                style = lightScaledTextStyle(LightThemeTokens.typography.superfine, bg),
+                maxLines = 1,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .border(1.dp, content.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                .lightClickable(onClick = onKeepOn)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        ) {
+            LightText(
+                text = "Keep On",
+                variant = LightTextVariant.Superfine,
+            )
+        }
     }
 }
 
@@ -731,6 +919,23 @@ fun JournalNotesComposer(
             }
         }
 
+        val showWheelBumpPrompt by JournalComposerWheelController.showBumpPrompt.collectAsState()
+        val wheelPromptScope = rememberCoroutineScope()
+        if (showWheelBumpPrompt) {
+            WheelBumpQuickPromptBanner(
+                onTurnOff = {
+                    JournalComposerWheelController.setEnabled(false)
+                    wheelPromptScope.launch {
+                        JournalRepository.peekInstance()?.let { repo ->
+                            val current = repo.getSettings()
+                            repo.saveSettings(current.copy(wheelCursorEnabled = false))
+                        }
+                    }
+                },
+                onKeepOn = { JournalComposerWheelController.dismissBumpPromptForSession() },
+            )
+        }
+
         // Full edge-to-edge hairline divider right above the keyboard
         Spacer(
             modifier = Modifier
@@ -938,6 +1143,23 @@ fun JournalCenteredInputComposer(
                         .background(content.copy(alpha = 0.45f)),
                 )
             }
+        }
+
+        val showCenteredWheelBumpPrompt by JournalComposerWheelController.showBumpPrompt.collectAsState()
+        val centeredWheelPromptScope = rememberCoroutineScope()
+        if (showCenteredWheelBumpPrompt) {
+            WheelBumpQuickPromptBanner(
+                onTurnOff = {
+                    JournalComposerWheelController.setEnabled(false)
+                    centeredWheelPromptScope.launch {
+                        JournalRepository.peekInstance()?.let { repo ->
+                            val current = repo.getSettings()
+                            repo.saveSettings(current.copy(wheelCursorEnabled = false))
+                        }
+                    }
+                },
+                onKeepOn = { JournalComposerWheelController.dismissBumpPromptForSession() },
+            )
         }
 
         Spacer(

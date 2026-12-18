@@ -177,6 +177,10 @@ class SettingsViewModel(
         update { it.copy(autoTagEntries = !it.autoTagEntries) }
     }
 
+    fun toggleWheelCursorEnabled() {
+        update { it.copy(wheelCursorEnabled = !it.wheelCursorEnabled) }
+    }
+
     fun toggleTheme() {
         if (LightThemeController.isDarkTheme) {
             LightThemeController.setLightTheme()
@@ -483,6 +487,18 @@ class SettingsScreen(
                                     subtitle = "Auto-select matching tags from what you write",
                                     badge = if (settings.autoTagEntries) "ON" else "OFF",
                                     onClick = { viewModel.toggleAutoTagEntries() },
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                SettingsActionRow(
+                                    title = "Wheel Cursor Editing",
+                                    subtitle = if (settings.wheelCursorEnabled) {
+                                        "Turn wheel to move cursor between letters while typing"
+                                    } else {
+                                        "Off — wheel controls screen brightness while typing"
+                                    },
+                                    badge = if (settings.wheelCursorEnabled) "ON" else "OFF",
+                                    onClick = { viewModel.toggleWheelCursorEnabled() },
                                     modifier = Modifier.padding(end = sidePad),
                                 )
 

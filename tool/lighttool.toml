@@ -1,8 +1,8 @@
 [tool]
 id = "com.setholson.journal"
 label = "Journal"
-versionCode = 28
-versionName = "2.2.2"
+versionCode = 29
+versionName = "2.2.3"
 permissions = [
     "android.permission.INTERNET",
     "android.permission.ACCESS_NETWORK_STATE",

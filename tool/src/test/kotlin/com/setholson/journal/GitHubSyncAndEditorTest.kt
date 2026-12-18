@@ -147,4 +147,49 @@ class GitHubSyncAndEditorTest {
         assertEquals(5, com.setholson.journal.ui.stepCursorPosition(text, 3, 1)) // jumps whole emoji forward
         assertEquals(6, com.setholson.journal.ui.stepCursorPosition(text, 5, 10)) // clamps at end
     }
+
+    @Test
+    fun wheelAccidentalBumpDetector_promptsOnRepeatedTinyBumpsWhileTyping() {
+        val detector = com.setholson.journal.ui.WheelAccidentalBumpDetector()
+        // 3 isolated 1-2 tick bumps interrupted by typing should not trigger yet
+        assertFalse(detector.onWheelTick(1, 1_000L))
+        assertFalse(detector.onTypingActivity(1_200L))
+        assertFalse(detector.onWheelTick(1, 5_000L))
+        assertFalse(detector.onWheelTick(1, 5_100L))
+        assertFalse(detector.onTypingActivity(5_400L))
+        assertFalse(detector.onWheelTick(1, 12_000L))
+        assertFalse(detector.onTypingActivity(12_300L))
+        // 4th tiny bump followed by typing triggers the quick toggle prompt
+        assertFalse(detector.onWheelTick(1, 20_000L))
+        assertTrue(detector.onTypingActivity(20_300L))
+        // Dismissing for the session suppresses further prompts
+        detector.dismissForSession()
+        assertFalse(detector.onWheelTick(1, 25_000L))
+        assertFalse(detector.onTypingActivity(25_200L))
+    }
+
+    @Test
+    fun wheelAccidentalBumpDetector_ignoresIntentionalContinuousScrollingAndStaleBumps() {
+        val detector = com.setholson.journal.ui.WheelAccidentalBumpDetector()
+        // 2 small bumps followed by a deliberate 5-tick cursor roll resets suspicion
+        assertFalse(detector.onWheelTick(1, 1_000L))
+        assertFalse(detector.onTypingActivity(1_200L))
+        assertFalse(detector.onWheelTick(1, 3_000L))
+        assertFalse(detector.onTypingActivity(3_200L))
+        assertFalse(detector.onWheelTick(1, 5_000L))
+        assertFalse(detector.onWheelTick(1, 5_100L))
+        assertFalse(detector.onWheelTick(1, 5_200L))
+        assertFalse(detector.onWheelTick(1, 5_300L))
+        assertFalse(detector.onWheelTick(1, 5_400L))
+        assertFalse(detector.onTypingActivity(5_600L))
+        // Stale bumps older than 45s expire before reaching threshold
+        assertFalse(detector.onWheelTick(1, 10_000L))
+        assertFalse(detector.onTypingActivity(10_200L))
+        assertFalse(detector.onWheelTick(1, 60_000L))
+        assertFalse(detector.onTypingActivity(60_200L))
+        assertFalse(detector.onWheelTick(1, 70_000L))
+        assertFalse(detector.onTypingActivity(70_200L))
+        assertFalse(detector.onWheelTick(1, 80_000L))
+        assertFalse(detector.onTypingActivity(80_200L))
+    }
 }

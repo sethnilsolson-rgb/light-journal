@@ -68,11 +68,18 @@ class JournalRepository internal constructor(
     // -------------------------------------------------------------------------
 
     suspend fun getSettings(): JournalSettings = withContext(Dispatchers.IO) {
-        val raw = dao.getSetting(KEY_SETTINGS) ?: return@withContext JournalSettings()
-        runCatching { json.decodeFromString<JournalSettings>(raw) }.getOrDefault(JournalSettings())
+        val raw = dao.getSetting(KEY_SETTINGS)
+        val loaded = if (raw == null) {
+            JournalSettings()
+        } else {
+            runCatching { json.decodeFromString<JournalSettings>(raw) }.getOrDefault(JournalSettings())
+        }
+        com.setholson.journal.ui.JournalComposerWheelController.setEnabled(loaded.wheelCursorEnabled)
+        loaded
     }
 
     suspend fun saveSettings(settings: JournalSettings) = withContext(Dispatchers.IO) {
+        com.setholson.journal.ui.JournalComposerWheelController.setEnabled(settings.wheelCursorEnabled)
         dao.putSetting(
             JournalSettingEntity(KEY_SETTINGS, json.encodeToString(settings))
         )
