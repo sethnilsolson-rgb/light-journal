@@ -26,6 +26,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -105,9 +106,10 @@ object MeditationTimerController {
     private var pausedRemainingTimelineSec: Int? = null
     private var activeSettings: JournalSettings = JournalSettings()
     private val completionHandled = AtomicBoolean(false)
+    private val _isAppForeground = MutableStateFlow(true)
 
     private var latestVibrator: LightVibrator? = null
-    private var latestLightContext: SealedLightContext? = null
+    private var latestFilesDir: File? = null
     private var latestRepository: JournalRepository? = null
 
     // Deliberately >= 110ms pulses on LightVibrationUsage.Alarm so LightOS haptic motor
@@ -165,8 +167,22 @@ object MeditationTimerController {
     ) {
         latestVibrator = sealedActivity.vibrator
         ReminderAlarmController.attachVibrator(sealedActivity.vibrator)
-        latestLightContext = lightContext
+        latestFilesDir = lightContext.filesDir
         latestRepository = repository
+    }
+
+    fun setAppForeground(foreground: Boolean) {
+        _isAppForeground.value = foreground
+    }
+
+    private fun releasePlayer() {
+        val current = player
+        player = null
+        if (current != null) {
+            runCatching { current.stop() }
+            runCatching { current.setMediaQueue(emptyList()) }
+            runCatching { current.release() }
+        }
     }
 
     fun updateSettings(settings: JournalSettings) {
@@ -527,6 +543,17 @@ object MeditationTimerController {
                         pausedSinceMs = 0L
                     }
 
+                    // While backgrounded with no remaining breath/transition haptics, suspend UI
+                    // ticks completely: detached foreground audio + endItemWatcher still trigger
+                    // the end chime and completion haptics at the exact second.
+                    val hasUpcomingCue = (nextSliceIdx until timeline.size).any {
+                        timeline[it].segment.breathCue != null
+                    }
+                    if (!_isAppForeground.value && !hasUpcomingCue && pausedSinceMs == 0L) {
+                        _isAppForeground.first { it }
+                        continue
+                    }
+
                     // Align sleep to the next whole-second display flip or next haptic cue boundary
                     // (cuts wakeups by ~75% vs fixed 250ms polling while keeping haptic timing crisp).
                     val nextCueMs = if (nextSliceIdx < timeline.size) {
@@ -564,7 +591,7 @@ object MeditationTimerController {
         monitorJob?.cancel()
         monitorJob = null
         _isRunning.value = false
-        runCatching { player?.pause() }
+        releasePlayer()
     }
 
     fun reset() {
@@ -589,10 +616,7 @@ object MeditationTimerController {
         endItemIndex = -1
         activeTimeline = emptyList()
         activeTotalTimelineSec = 0
-        runCatching {
-            player?.stop()
-            player?.setMediaQueue(emptyList())
-        }
+        releasePlayer()
     }
 
     private fun ensureDetachedPlayer(sealedActivity: SealedLightActivity): LightAudioPlayer {
@@ -698,12 +722,22 @@ object MeditationTimerController {
 
         stopAfterChimeJob?.cancel()
         stopAfterChimeJob = scope.launch {
-            delay(if (playChimeSound) 6_500L else 600L)
-            if (!_isRunning.value) {
-                runCatching {
-                    player?.stop()
-                    player?.setMediaQueue(emptyList())
+            if (playChimeSound) {
+                // Let the 6s singing bowl chime play through cleanly even if wall clock finished slightly ahead
+                delay(1_500L)
+                val waitLimit = SystemClock.elapsedRealtime() + 7_500L
+                while (isActive && !_isRunning.value &&
+                    player?.isPlaying?.value == true &&
+                    SystemClock.elapsedRealtime() < waitLimit
+                ) {
+                    delay(300L)
                 }
+                delay(350L)
+            } else {
+                delay(600L)
+            }
+            if (!_isRunning.value) {
+                releasePlayer()
             }
         }
     }

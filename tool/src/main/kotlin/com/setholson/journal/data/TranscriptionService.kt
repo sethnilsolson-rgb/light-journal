@@ -373,6 +373,87 @@ object TranscriptionService {
         }
     }
 
+    /**
+     * Generates a calm, personal weekly reflection from a pre-formatted journal prompt using the
+     * user's configured Gemini or OpenAI API key. Only invoked when the user explicitly opts in
+     * to AI Weekly Reflection in Settings.
+     */
+    suspend fun generateWeeklyReflection(
+        prompt: String,
+        settings: JournalSettings,
+    ): TranscriptionResult = withContext(Dispatchers.IO) {
+        val key = settings.transcriptionApiKey.trim()
+        if (key.isEmpty()) {
+            return@withContext TranscriptionResult.Error("No API key set.", missingKey = true)
+        }
+        val provider = TranscriptionProvider.fromId(settings.transcriptionProvider)
+        runCatching {
+            when (provider) {
+                TranscriptionProvider.GEMINI -> {
+                    val contents = JSONArray().put(
+                        JSONObject().put(
+                            "parts",
+                            JSONArray().put(JSONObject().put("text", prompt)),
+                        ),
+                    )
+                    callGeminiStreamingWithFallback(
+                        contents = contents,
+                        apiKey = key,
+                        primaryModels = IMAGE_GEMINI_MODELS,
+                        readTimeoutMs = STREAM_READ_TIMEOUT_MS,
+                        maxOutputTokens = 700,
+                    )
+                }
+                TranscriptionProvider.OPENAI -> {
+                    generateTextOpenAi(prompt, key)
+                }
+            }
+        }.getOrElse { err ->
+            TranscriptionResult.Error(friendlyNetworkError(err))
+        }
+    }
+
+    private fun generateTextOpenAi(prompt: String, apiKey: String): TranscriptionResult {
+        val payload = JSONObject()
+            .put("model", "gpt-4o-mini")
+            .put("max_tokens", 700)
+            .put(
+                "messages",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("content", prompt),
+                ),
+            )
+        val url = URL("https://api.openai.com/v1/chat/completions")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = OPENAI_READ_TIMEOUT_MS
+            setRequestProperty("Authorization", "Bearer $apiKey")
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        }
+        try {
+            conn.outputStream.use { out ->
+                out.write(payload.toString().toByteArray(Charsets.UTF_8))
+            }
+            val code = conn.responseCode
+            val raw = readBody(conn)
+            if (code in 200..299) {
+                val text = parseOpenAiText(raw)
+                return if (text.isNotBlank()) {
+                    TranscriptionResult.Success(text)
+                } else {
+                    TranscriptionResult.Error("Empty response.")
+                }
+            }
+            return TranscriptionResult.Error(extractApiError(raw, code))
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Gemini REST API (Streaming SSE + Low/Minimal Thinking + Auto-Fallback)
     // -------------------------------------------------------------------------

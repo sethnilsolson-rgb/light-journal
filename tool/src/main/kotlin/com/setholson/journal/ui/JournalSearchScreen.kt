@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.setholson.journal.data.JournalRepository
 import com.setholson.journal.data.ReminderAlarmController
+import com.setholson.journal.data.parseJournalSearchQuery
 import com.setholson.journal.model.JournalEntry
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
@@ -174,6 +175,7 @@ class JournalSearchScreen(
 
         val textFieldState = rememberTextFieldState(query)
         val keyboardOptionsFlow = rememberKeyboardOptions()
+        val parsedQuery = parseJournalSearchQuery(query)
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -194,7 +196,7 @@ class JournalSearchScreen(
                         keyboardOptionsFlow = keyboardOptionsFlow,
                         vibrator = sealedActivity.vibrator,
                         submitLabel = "Search",
-                        placeholder = "Words, tags, location\u2026",
+                        placeholder = "Words, #tags, month, day, year\u2026",
                         onSubmit = { text -> viewModel.submitQuery(text) },
                         onBack = { viewModel.closeEditor() },
                         editorKey = "journal-search",
@@ -208,6 +210,14 @@ class JournalSearchScreen(
                                 onClick = { goBack() },
                             ),
                             center = LightTopBarCenter.Text("Search"),
+                            rightButton = if (query.isNotBlank()) {
+                                LightBarButton.Text(
+                                    text = "Clear",
+                                    onClick = { viewModel.submitQuery("") },
+                                )
+                            } else {
+                                null
+                            },
                             modifier = Modifier.padding(bottom = 0.25f.gridUnitsAsDp()),
                         )
 
@@ -219,7 +229,7 @@ class JournalSearchScreen(
                             LightTextField(
                                 label = "",
                                 value = query,
-                                placeholder = "Search entries…",
+                                placeholder = "Words, #tags, month, day, year…",
                                 onClick = {
                                     textFieldState.setTextAndPlaceCursorAtEnd(query)
                                     viewModel.openEditor()
@@ -228,31 +238,47 @@ class JournalSearchScreen(
                             )
                         }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = sidePad, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        JournalFilter.entries.forEach { f ->
-                            SelectableChip(f.label, f == filter) { viewModel.selectFilter(f) }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = sidePad, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            JournalFilter.entries.forEach { f ->
+                                SelectableChip(f.label, f == filter) { viewModel.selectFilter(f) }
+                            }
                         }
-                    }
 
-                    LightScrollView(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .padding(start = sidePad),
-                    ) {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        LightText(
-                            text = "${results.size} ${if (results.size == 1) "entry" else "entries"}",
-                            variant = LightTextVariant.Detail,
-                            lighten = true,
-                            modifier = Modifier.padding(end = scrollEndPad, bottom = 6.dp),
-                        )
+                        LightScrollView(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(start = sidePad),
+                        ) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            val countLabel = "${results.size} ${if (results.size == 1) "entry" else "entries"}"
+                            val summaryLine = if (parsedQuery.contextLabels.isNotEmpty()) {
+                                "${parsedQuery.contextLabels.joinToString(" · ")} · $countLabel"
+                            } else {
+                                countLabel
+                            }
+                            LightText(
+                                text = summaryLine,
+                                variant = LightTextVariant.Detail,
+                                lighten = true,
+                                modifier = Modifier.padding(end = scrollEndPad, bottom = 2.dp),
+                            )
+                            if (query.isBlank()) {
+                                LightText(
+                                    text = "Try: december, sunday, dec 24, 2024, last week, #family",
+                                    variant = LightTextVariant.Superfine,
+                                    lighten = true,
+                                    modifier = Modifier.padding(end = scrollEndPad, bottom = 6.dp),
+                                )
+                            } else {
+                                Spacer(modifier = Modifier.height(4.dp))
+                            }
 
                         val fmt = SimpleDateFormat("EEE, MMM d, yyyy", Locale.US)
                         results.forEach { entry ->

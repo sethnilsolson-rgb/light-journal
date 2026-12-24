@@ -2,6 +2,7 @@ package com.setholson.journal.data
 
 import com.setholson.journal.model.PendingTranscription
 import com.setholson.journal.model.PendingTranscriptionStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -178,13 +179,16 @@ object PhotoTranscriptionQueue {
 
                     val settings = repository.getSettings()
                     if (!TranscriptionService.isConfigured(settings)) {
-                        // Mark queued items clearly if API key isn't set yet
-                        repository.savePendingTranscription(
-                            next.copy(
-                                status = PendingTranscriptionStatus.FAILED,
-                                errorMessage = "Add a Gemini or OpenAI key in Settings or Wi-Fi Import.",
-                            ),
-                        )
+                        // Mark all queued items clearly if API key isn't set yet
+                        val missingKeyMsg = "Add a Gemini or OpenAI key in Settings or Wi-Fi Import."
+                        all.filter { it.status == PendingTranscriptionStatus.QUEUED }.forEach { queued ->
+                            repository.savePendingTranscription(
+                                queued.copy(
+                                    status = PendingTranscriptionStatus.FAILED,
+                                    errorMessage = missingKeyMsg,
+                                ),
+                            )
+                        }
                         refreshFromDb(repository)
                         break
                     }
@@ -197,18 +201,27 @@ object PhotoTranscriptionQueue {
                     refreshFromDb(repository)
 
                     val photoFile = repository.getPhotoFile(working.photoFileName)
-                    var result = TranscriptionService.transcribeJournalPhotoWithDate(
-                        file = photoFile,
-                        originalFileName = working.originalFileName,
-                        settings = settings,
-                    )
-                    // One gentle retry for transient network / rate-limit errors
-                    if (result is StructuredPhotoTranscriptionResult.Error && !result.missingKey) {
-                        delay(1_800L)
-                        result = TranscriptionService.transcribeJournalPhotoWithDate(
+                    val result = try {
+                        var attempt = TranscriptionService.transcribeJournalPhotoWithDate(
                             file = photoFile,
                             originalFileName = working.originalFileName,
                             settings = settings,
+                        )
+                        // One gentle retry for transient network / rate-limit errors
+                        if (attempt is StructuredPhotoTranscriptionResult.Error && !attempt.missingKey) {
+                            delay(1_800L)
+                            attempt = TranscriptionService.transcribeJournalPhotoWithDate(
+                                file = photoFile,
+                                originalFileName = working.originalFileName,
+                                settings = settings,
+                            )
+                        }
+                        attempt
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        StructuredPhotoTranscriptionResult.Error(
+                            e.message?.take(120) ?: "Transcription failed.",
                         )
                     }
 

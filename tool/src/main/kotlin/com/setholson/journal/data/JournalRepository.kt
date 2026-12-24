@@ -132,23 +132,9 @@ class JournalRepository internal constructor(
             onlyAudio -> dao.getEntriesWithAudio().map { it.toModel() }
             else -> dao.getAllEntriesDesc().map { it.toModel() }
         }
-        val q = query.trim().lowercase(Locale.US)
-        if (q.isBlank()) return@withContext base
-        val terms = q.split(Regex("\\s+")).filter { it.isNotBlank() }
-        base.filter { entry ->
-            val haystack = buildString {
-                append(entry.title).append(' ')
-                append(entry.body).append(' ')
-                append(entry.promptUsed).append(' ')
-                append(entry.mood.label).append(' ')
-                append(entry.tags.joinToString(" ")).append(' ')
-                append(entry.locationName).append(' ')
-                append(entry.weatherSummary).append(' ')
-                append(entry.circumstances).append(' ')
-                append(entry.sourceApp)
-            }.lowercase(Locale.US)
-            terms.all { haystack.contains(it) }
-        }
+        val parsed = parseJournalSearchQuery(query)
+        if (parsed.isEmpty) return@withContext base
+        base.filter { entry -> parsed.matches(entry) }
     }
 
     suspend fun saveEntry(entry: JournalEntry): Long = withContext(Dispatchers.IO) {
@@ -1081,6 +1067,17 @@ class JournalRepository internal constructor(
             dao.countWellnessSessionsOnDate(dateIsoOf(now)) > 0
         }
 
+    suspend fun getWellnessSecondsByDateIso(): Map<String, Int> = withContext(Dispatchers.IO) {
+        val sessions = dao.getAllWellnessSessions()
+        val byDate = HashMap<String, Int>()
+        for (s in sessions) {
+            if (s.dateIso.isNotBlank()) {
+                byDate[s.dateIso] = (byDate[s.dateIso] ?: 0) + s.durationSeconds.coerceAtLeast(0)
+            }
+        }
+        byDate
+    }
+
     suspend fun getStats(): JournalStats = withContext(Dispatchers.IO) {
         val entries = dao.getAllEntriesDesc()
         val sessions = dao.getAllWellnessSessions()
@@ -1329,4 +1326,354 @@ class JournalRepository internal constructor(
             return current to longest
         }
     }
+}
+
+/**
+ * Structured context-aware journal search query supporting temporal tokens
+ * (months, weekdays, years, month+day, full dates, relative phrases) combined
+ * with free-text matching across titles, body, tags, mood, location, weather,
+ * circumstances, and prompts.
+ */
+data class ParsedJournalSearchQuery(
+    val years: Set<Int> = emptySet(),
+    val months: Set<Int> = emptySet(), // 1..12
+    val daysOfMonth: Set<Int> = emptySet(), // 1..31
+    val daysOfWeek: Set<Int> = emptySet(), // Calendar.SUNDAY..Calendar.SATURDAY
+    val dateRangeKeys: LongRange? = null, // inclusive dayKey range for relative queries
+    val textTerms: List<String> = emptyList(),
+    val contextLabels: List<String> = emptyList(),
+) {
+    val isEmpty: Boolean
+        get() = years.isEmpty() &&
+            months.isEmpty() &&
+            daysOfMonth.isEmpty() &&
+            daysOfWeek.isEmpty() &&
+            dateRangeKeys == null &&
+            textTerms.isEmpty()
+
+    fun matches(entry: JournalEntry): Boolean {
+        if (years.isNotEmpty() && entry.year !in years) return false
+        if (months.isNotEmpty() && entry.month !in months) return false
+        if (daysOfMonth.isNotEmpty() && entry.dayOfMonth !in daysOfMonth) return false
+        if (daysOfWeek.isNotEmpty()) {
+            val cal = Calendar.getInstance().apply {
+                set(Calendar.YEAR, entry.year)
+                set(Calendar.MONTH, (entry.month - 1).coerceIn(0, 11))
+                set(Calendar.DAY_OF_MONTH, entry.dayOfMonth.coerceIn(1, 31))
+                set(Calendar.HOUR_OF_DAY, 12)
+            }
+            if (cal.get(Calendar.DAY_OF_WEEK) !in daysOfWeek) return false
+        }
+        if (dateRangeKeys != null) {
+            val key = JournalRepository.dayKey(entry.year, entry.month, entry.dayOfMonth)
+            if (key !in dateRangeKeys) return false
+        }
+        if (textTerms.isEmpty()) return true
+
+        val haystack = buildString {
+            append(entry.title).append(' ')
+            append(entry.body).append(' ')
+            append(entry.promptUsed).append(' ')
+            append(entry.mood.label).append(' ')
+            append(entry.tags.joinToString(" ")).append(' ')
+            append(entry.locationName).append(' ')
+            append(entry.weatherSummary).append(' ')
+            append(entry.circumstances).append(' ')
+            append(entry.sourceApp).append(' ')
+            append(MONTH_FULL_NAMES.getOrElse(entry.month - 1) { "" }).append(' ')
+            append(String.format(Locale.US, "%04d-%02d-%02d", entry.year, entry.month, entry.dayOfMonth))
+        }.lowercase(Locale.US)
+
+        return textTerms.all { term -> haystack.contains(term) }
+    }
+}
+
+private val MONTH_FULL_NAMES = listOf(
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+
+private val MONTH_TOKEN_MAP = mapOf(
+    "jan" to 1, "january" to 1,
+    "feb" to 2, "february" to 2,
+    "mar" to 3, "march" to 3,
+    "apr" to 4, "april" to 4,
+    "may" to 5,
+    "jun" to 6, "june" to 6,
+    "jul" to 7, "july" to 7,
+    "aug" to 8, "august" to 8,
+    "sep" to 9, "sept" to 9, "september" to 9,
+    "oct" to 10, "october" to 10,
+    "nov" to 11, "november" to 11,
+    "dec" to 12, "december" to 12,
+)
+
+private val WEEKDAY_TOKEN_MAP = mapOf(
+    "sun" to Calendar.SUNDAY, "sunday" to Calendar.SUNDAY, "sundays" to Calendar.SUNDAY,
+    "mon" to Calendar.MONDAY, "monday" to Calendar.MONDAY, "mondays" to Calendar.MONDAY,
+    "tue" to Calendar.TUESDAY, "tues" to Calendar.TUESDAY, "tuesday" to Calendar.TUESDAY, "tuesdays" to Calendar.TUESDAY,
+    "wed" to Calendar.WEDNESDAY, "wednesday" to Calendar.WEDNESDAY, "wednesdays" to Calendar.WEDNESDAY,
+    "thu" to Calendar.THURSDAY, "thur" to Calendar.THURSDAY, "thurs" to Calendar.THURSDAY, "thursday" to Calendar.THURSDAY, "thursdays" to Calendar.THURSDAY,
+    "fri" to Calendar.FRIDAY, "friday" to Calendar.FRIDAY, "fridays" to Calendar.FRIDAY,
+    "sat" to Calendar.SATURDAY, "saturday" to Calendar.SATURDAY, "saturdays" to Calendar.SATURDAY,
+)
+
+private val WEEKDAY_DISPLAY_MAP = mapOf(
+    Calendar.SUNDAY to "Sunday",
+    Calendar.MONDAY to "Monday",
+    Calendar.TUESDAY to "Tuesday",
+    Calendar.WEDNESDAY to "Wednesday",
+    Calendar.THURSDAY to "Thursday",
+    Calendar.FRIDAY to "Friday",
+    Calendar.SATURDAY to "Saturday",
+)
+
+fun parseJournalSearchQuery(
+    rawQuery: String,
+    now: Calendar = Calendar.getInstance(),
+): ParsedJournalSearchQuery {
+    val trimmed = rawQuery.trim()
+    if (trimmed.isEmpty()) return ParsedJournalSearchQuery()
+
+    val years = mutableSetOf<Int>()
+    val months = mutableSetOf<Int>()
+    val daysOfMonth = mutableSetOf<Int>()
+    val daysOfWeek = mutableSetOf<Int>()
+    var dateRangeKeys: LongRange? = null
+    val contextLabels = mutableListOf<String>()
+
+    var working = trimmed.lowercase(Locale.US)
+
+    val todayKey = JournalRepository.dayKey(
+        now.get(Calendar.YEAR),
+        now.get(Calendar.MONTH) + 1,
+        now.get(Calendar.DAY_OF_MONTH),
+    )
+
+    // 1. Multi-word relative phrases first
+    fun consumePhrase(regex: Regex, onMatch: () -> Unit) {
+        if (regex.containsMatchIn(working)) {
+            working = regex.replace(working, " ")
+            onMatch()
+        }
+    }
+
+    consumePhrase(Regex("""\bthis\s+week\b""")) {
+        val dowOffset = (now.get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY).coerceIn(0, 6).toLong()
+        dateRangeKeys = (todayKey - dowOffset)..todayKey
+        contextLabels += "This week"
+    }
+    consumePhrase(Regex("""\blast\s+week\b""")) {
+        val dowOffset = (now.get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY).coerceIn(0, 6).toLong()
+        val endLastWeek = todayKey - dowOffset - 1L
+        dateRangeKeys = (endLastWeek - 6L)..endLastWeek
+        contextLabels += "Last week"
+    }
+    consumePhrase(Regex("""\bthis\s+month\b""")) {
+        years += now.get(Calendar.YEAR)
+        val m = now.get(Calendar.MONTH) + 1
+        months += m
+        contextLabels += "${MONTH_FULL_NAMES[m - 1]} ${now.get(Calendar.YEAR)}"
+    }
+    consumePhrase(Regex("""\blast\s+month\b""")) {
+        val prev = (now.clone() as Calendar).apply { add(Calendar.MONTH, -1) }
+        val y = prev.get(Calendar.YEAR)
+        val m = prev.get(Calendar.MONTH) + 1
+        years += y
+        months += m
+        contextLabels += "${MONTH_FULL_NAMES[m - 1]} $y"
+    }
+    consumePhrase(Regex("""\bthis\s+year\b""")) {
+        val y = now.get(Calendar.YEAR)
+        years += y
+        contextLabels += y.toString()
+    }
+    consumePhrase(Regex("""\blast\s+year\b""")) {
+        val y = now.get(Calendar.YEAR) - 1
+        years += y
+        contextLabels += y.toString()
+    }
+
+    // 2. Tokenize and parse structured dates, months, weekdays, years, and free-text terms
+    val rawTokens = working.split(Regex("""\s+""")).filter { it.isNotBlank() }
+    val consumed = BooleanArray(rawTokens.size)
+    val textTerms = mutableListOf<String>()
+
+    fun stripOrdinalDay(tok: String): Int? {
+        val m = Regex("""^(\d{1,2})(?:st|nd|rd|th)?$""").matchEntire(tok) ?: return null
+        return m.groupValues[1].toIntOrNull()?.takeIf { it in 1..31 }
+    }
+
+    for (i in rawTokens.indices) {
+        if (consumed[i]) continue
+        val clean = rawTokens[i].trim(',', '.', ';', ':')
+        if (clean.isEmpty()) continue
+
+        // Explicit #tag always treated as a tag/text term
+        if (clean.startsWith("#") && clean.length > 1) {
+            textTerms += clean.removePrefix("#")
+            consumed[i] = true
+            continue
+        }
+
+        // Single-word relative dates
+        if (clean == "today") {
+            dateRangeKeys = todayKey..todayKey
+            contextLabels += "Today"
+            consumed[i] = true
+            continue
+        }
+        if (clean == "yesterday") {
+            dateRangeKeys = (todayKey - 1L)..(todayKey - 1L)
+            contextLabels += "Yesterday"
+            consumed[i] = true
+            continue
+        }
+
+        // Full ISO date YYYY-MM-DD or YYYY/MM/DD
+        Regex("""^((?:19|20)\d{2})[-/](\d{1,2})[-/](\d{1,2})$""").matchEntire(clean)?.let { m ->
+            val y = m.groupValues[1].toIntOrNull()
+            val mo = m.groupValues[2].toIntOrNull()
+            val d = m.groupValues[3].toIntOrNull()
+            if (y != null && mo != null && d != null && mo in 1..12 && d in 1..31) {
+                years += y
+                months += mo
+                daysOfMonth += d
+                contextLabels += "${MONTH_FULL_NAMES[mo - 1]} $d, $y"
+                consumed[i] = true
+                return@let
+            }
+        }
+        if (consumed[i]) continue
+
+        // Year-Month YYYY-MM or YYYY/MM
+        Regex("""^((?:19|20)\d{2})[-/](\d{1,2})$""").matchEntire(clean)?.let { m ->
+            val y = m.groupValues[1].toIntOrNull()
+            val mo = m.groupValues[2].toIntOrNull()
+            if (y != null && mo != null && mo in 1..12) {
+                years += y
+                months += mo
+                contextLabels += "${MONTH_FULL_NAMES[mo - 1]} $y"
+                consumed[i] = true
+                return@let
+            }
+        }
+        if (consumed[i]) continue
+
+        // US date M/D/YYYY or M/D/YY
+        Regex("""^(\d{1,2})[-/](\d{1,2})[-/]((?:19|20)?\d{2})$""").matchEntire(clean)?.let { m ->
+            val mo = m.groupValues[1].toIntOrNull()
+            val d = m.groupValues[2].toIntOrNull()
+            val rawY = m.groupValues[3].toIntOrNull()
+            val y = when {
+                rawY == null -> null
+                rawY in 1900..2099 -> rawY
+                rawY in 0..49 -> 2000 + rawY
+                rawY in 50..99 -> 1900 + rawY
+                else -> null
+            }
+            if (y != null && mo != null && d != null && mo in 1..12 && d in 1..31) {
+                years += y
+                months += mo
+                daysOfMonth += d
+                contextLabels += "${MONTH_FULL_NAMES[mo - 1]} $d, $y"
+                consumed[i] = true
+                return@let
+            }
+        }
+        if (consumed[i]) continue
+
+        // Month/Day M/D or M-D (e.g. "12/24" -> Dec 24 across all years!)
+        Regex("""^(\d{1,2})[-/](\d{1,2})$""").matchEntire(clean)?.let { m ->
+            val mo = m.groupValues[1].toIntOrNull()
+            val d = m.groupValues[2].toIntOrNull()
+            if (mo != null && d != null && mo in 1..12 && d in 1..31) {
+                months += mo
+                daysOfMonth += d
+                contextLabels += "${MONTH_FULL_NAMES[mo - 1]} $d"
+                consumed[i] = true
+                return@let
+            }
+        }
+        if (consumed[i]) continue
+
+        // Month/Year M/YYYY
+        Regex("""^(\d{1,2})[-/]((?:19|20)\d{2})$""").matchEntire(clean)?.let { m ->
+            val mo = m.groupValues[1].toIntOrNull()
+            val y = m.groupValues[2].toIntOrNull()
+            if (mo != null && y != null && mo in 1..12) {
+                months += mo
+                years += y
+                contextLabels += "${MONTH_FULL_NAMES[mo - 1]} $y"
+                consumed[i] = true
+                return@let
+            }
+        }
+        if (consumed[i]) continue
+
+        // Month name (optionally paired with adjacent day number, e.g. "dec 24" or "december 24th")
+        val monthNum = MONTH_TOKEN_MAP[clean]
+        if (monthNum != null) {
+            months += monthNum
+            consumed[i] = true
+            val nextClean = rawTokens.getOrNull(i + 1)?.trim(',', '.', ';', ':').orEmpty()
+            val pairedDay = stripOrdinalDay(nextClean)
+            if (pairedDay != null) {
+                daysOfMonth += pairedDay
+                consumed[i + 1] = true
+                contextLabels += "${MONTH_FULL_NAMES[monthNum - 1]} $pairedDay"
+            } else {
+                contextLabels += MONTH_FULL_NAMES[monthNum - 1]
+            }
+            continue
+        }
+
+        // Day number followed by month name (e.g. "24 dec" or "24th december")
+        val leadingDay = stripOrdinalDay(clean)
+        if (leadingDay != null) {
+            val nextClean = rawTokens.getOrNull(i + 1)?.trim(',', '.', ';', ':').orEmpty()
+            val nextMonth = MONTH_TOKEN_MAP[nextClean]
+            if (nextMonth != null) {
+                months += nextMonth
+                daysOfMonth += leadingDay
+                consumed[i] = true
+                consumed[i + 1] = true
+                contextLabels += "${MONTH_FULL_NAMES[nextMonth - 1]} $leadingDay"
+                continue
+            }
+        }
+
+        // Weekday name (e.g. "sunday", "mon", "fridays")
+        val dow = WEEKDAY_TOKEN_MAP[clean]
+        if (dow != null) {
+            daysOfWeek += dow
+            consumed[i] = true
+            WEEKDAY_DISPLAY_MAP[dow]?.let { contextLabels += it }
+            continue
+        }
+
+        // Standalone 4-digit year (1990..2099)
+        Regex("""^(19[89]\d|20\d{2})$""").matchEntire(clean)?.let { m ->
+            val y = m.groupValues[1].toInt()
+            years += y
+            contextLabels += y.toString()
+            consumed[i] = true
+            return@let
+        }
+        if (consumed[i]) continue
+
+        // Fallback: free-text search token
+        textTerms += clean
+        consumed[i] = true
+    }
+
+    return ParsedJournalSearchQuery(
+        years = years,
+        months = months,
+        daysOfMonth = daysOfMonth,
+        daysOfWeek = daysOfWeek,
+        dateRangeKeys = dateRangeKeys,
+        textTerms = textTerms,
+        contextLabels = contextLabels.distinct(),
+    )
 }

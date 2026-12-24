@@ -451,6 +451,16 @@ class WellnessScreen(
         return super.onKeyUp(keyCode, event)
     }
 
+    override fun willShow() {
+        super.willShow()
+        MeditationTimerController.setAppForeground(true)
+    }
+
+    override fun onAppPause() {
+        MeditationTimerController.setAppForeground(false)
+        super.onAppPause()
+    }
+
     override fun createViewModel() = WellnessViewModel(repository, lightContext, sealedActivity).also {
         if (initialTab != WellnessTab.MEDITATE) {
             it.selectTab(initialTab)

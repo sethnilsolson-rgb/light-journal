@@ -2,6 +2,7 @@ package com.setholson.journal.data
 
 import com.setholson.journal.model.ImportReport
 import com.thelightphone.sdk.EntryPoint
+import com.thelightphone.sdk.LightAlert
 import com.thelightphone.sdk.LightEntryPoint
 import com.thelightphone.sdk.LightJob
 import com.thelightphone.sdk.LightJobHandler
@@ -715,6 +716,34 @@ val journalRepairJob: LightJobHandler = { ctx, _ ->
 object JournalEntryPoint : LightEntryPoint {
     private val _usbUpdateCount = MutableStateFlow(0L)
     val usbUpdateCount: StateFlow<Long> = _usbUpdateCount.asStateFlow()
+
+    private val alertLock = Any()
+    private val activeAlerts = mutableListOf<LightAlert>()
+    private val _incomingAlert = MutableStateFlow<LightAlert?>(null)
+    val incomingAlert: StateFlow<LightAlert?> = _incomingAlert.asStateFlow()
+
+    fun consumeIncomingAlert(): LightAlert? = synchronized(alertLock) {
+        val current = _incomingAlert.value
+        _incomingAlert.value = null
+        current
+    }
+
+    fun dismissActiveAlerts() {
+        val toDismiss = synchronized(alertLock) {
+            _incomingAlert.value = null
+            activeAlerts.toList().also { activeAlerts.clear() }
+        }
+        toDismiss.forEach { alert -> runCatching { alert.dismiss() } }
+    }
+
+    override suspend fun onAlert(alert: LightAlert): Boolean {
+        synchronized(alertLock) {
+            activeAlerts.removeAll { it.id == alert.id }
+            activeAlerts.add(alert)
+            _incomingAlert.value = alert
+        }
+        return true
+    }
 
     override fun getToolManagerManifest(): ClientToolManifest = ClientToolManifest(
         title = "Journal",

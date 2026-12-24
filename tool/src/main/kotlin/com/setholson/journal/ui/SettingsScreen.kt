@@ -173,6 +173,14 @@ class SettingsViewModel(
         update { it.copy(showStatsOnHome = !it.showStatsOnHome) }
     }
 
+    fun toggleWeeklySummaryEnabled() {
+        update { it.copy(weeklySummaryEnabled = !it.weeklySummaryEnabled) }
+    }
+
+    fun toggleWeeklySummaryAiEnabled() {
+        update { it.copy(weeklySummaryAiEnabled = !it.weeklySummaryAiEnabled) }
+    }
+
     fun toggleAutoTagEntries() {
         update { it.copy(autoTagEntries = !it.autoTagEntries) }
     }
@@ -434,6 +442,18 @@ class SettingsScreen(
                                     )
                                 }
 
+                                SettingsActionRow(
+                                    title = "AI Weekly Reflection",
+                                    subtitle = if (TranscriptionService.isConfigured(settings)) {
+                                        "Optional narrative in Weekly Recap"
+                                    } else {
+                                        "Uses API key above · on-device when off"
+                                    },
+                                    badge = if (settings.weeklySummaryAiEnabled) "ON" else "OFF",
+                                    onClick = { viewModel.toggleWeeklySummaryAiEnabled() },
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
                                 Spacer(modifier = Modifier.height(14.dp))
                                 LightText(
                                     text = "GENERAL",
@@ -479,6 +499,14 @@ class SettingsScreen(
                                     subtitle = "Show entry count & streak on Home",
                                     badge = if (settings.showStatsOnHome) "ON" else "OFF",
                                     onClick = { viewModel.toggleShowStatsOnHome() },
+                                    modifier = Modifier.padding(end = sidePad),
+                                )
+
+                                SettingsActionRow(
+                                    title = "Weekly Recap",
+                                    subtitle = "On-device weekly summary on Home",
+                                    badge = if (settings.weeklySummaryEnabled) "ON" else "OFF",
+                                    onClick = { viewModel.toggleWeeklySummaryEnabled() },
                                     modifier = Modifier.padding(end = sidePad),
                                 )
 

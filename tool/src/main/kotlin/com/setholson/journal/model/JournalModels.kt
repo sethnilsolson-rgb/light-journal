@@ -74,6 +74,8 @@ data class JournalSettings(
     val githubAutoSync: Boolean = true,
     val githubLastSyncEpochMs: Long = 0L,
     val githubLastSyncStatus: String = "",
+    val weeklySummaryEnabled: Boolean = false,
+    val weeklySummaryAiEnabled: Boolean = false,
 )
 
 enum class PendingTranscriptionStatus {
@@ -124,6 +126,40 @@ data class JournalStats(
     val totalMeditationMinutes: Int = 0,
     val entriesWithPhotos: Int = 0,
     val entriesWithAudio: Int = 0,
+)
+
+data class WeeklySummaryHighlight(
+    val entryId: Long,
+    val dayLabel: String,
+    val entryTitle: String,
+    val quote: String,
+    val starred: Boolean = false,
+)
+
+data class WeeklySummaryReport(
+    val weekKey: String, // e.g. "2026-12-13" (Sunday start ISO)
+    val startDateIso: String,
+    val endDateIso: String,
+    val rangeLabel: String, // e.g. "Dec 13–19" or "Dec 28–Jan 3"
+    val yearLabel: String, // e.g. "2026"
+    val isCurrentWeek: Boolean,
+    val entryCount: Int,
+    val activeDays: Int,
+    val totalWords: Int,
+    val prevWeekEntries: Int,
+    val prevWeekWords: Int,
+    val audioCount: Int,
+    val photoCount: Int,
+    val starredCount: Int,
+    val meditationMinutes: Int,
+    val topMoods: List<Pair<JournalMood, Int>>,
+    val moodArc: List<Pair<String, JournalMood>>, // e.g. [("Mon", GRATEFUL), ("Thu", PEACEFUL)]
+    val topTags: List<Pair<String, Int>>,
+    val topPlaces: List<String>,
+    val overviewParagraph: String,
+    val highlights: List<WeeklySummaryHighlight>,
+    val contentHash: String,
+    val entries: List<JournalEntry>,
 )
 
 data class ImportReport(

@@ -132,15 +132,13 @@ object ReminderAlarmController {
             }
         }
 
-        // 3. Start 30-second Alarm-channel chime via zero-Context MediaPlayer
+        // 3. Start 30-second Alarm-channel chime via zero-Context MediaPlayer (prepared off main thread)
         if (playChime) {
-            val wavFile = withContext(Dispatchers.IO) {
-                WellnessAudioSynth.ensureReminderAlarm30sWav(filesDir)
-            }
-            if (!_isRinging.value) return
-            withContext(Dispatchers.Main.immediate) {
+            val preparedPlayer = withContext(Dispatchers.IO) {
+                val wavFile = WellnessAudioSynth.ensureReminderAlarm30sWav(filesDir)
+                if (!_isRinging.value) return@withContext null
                 runCatching {
-                    val mp = MediaPlayer().apply {
+                    MediaPlayer().apply {
                         setAudioAttributes(
                             AudioAttributes.Builder()
                                 .setUsage(AudioAttributes.USAGE_ALARM)
@@ -151,10 +149,27 @@ object ReminderAlarmController {
                         setOnCompletionListener {
                             releasePlayerAndVibrator()
                         }
+                        setOnErrorListener { _, _, _ ->
+                            releasePlayerAndVibrator()
+                            true
+                        }
                         prepare()
-                        start()
                     }
-                    activePlayer = mp
+                }.getOrNull()
+            }
+            if (preparedPlayer != null) {
+                if (!_isRinging.value) {
+                    runCatching { preparedPlayer.release() }
+                    return
+                }
+                withContext(Dispatchers.Main.immediate) {
+                    if (!_isRinging.value) {
+                        runCatching { preparedPlayer.release() }
+                    } else {
+                        activePlayer = preparedPlayer
+                        runCatching { preparedPlayer.start() }
+                            .onFailure { releasePlayerAndVibrator() }
+                    }
                 }
             }
         }

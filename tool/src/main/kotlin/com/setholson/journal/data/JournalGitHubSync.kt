@@ -49,6 +49,7 @@ data class JournalGitHubSyncSummary(
 private data class TrackedJournalFile(
     val blobSha: String = "",
     val externalId: String = "",
+    val localBlobSha: String = "",
 )
 
 @Serializable
@@ -253,6 +254,9 @@ object JournalGitHubSync {
             if (entry.circumstances.isNotBlank()) {
                 append("circumstances: ").append(yamlScalar(entry.circumstances.trim())).append('\n')
             }
+            if (entry.promptUsed.isNotBlank()) {
+                append("prompt: ").append(yamlScalar(entry.promptUsed.trim())).append('\n')
+            }
             if (entry.starred) {
                 append("starred: true\n")
             }
@@ -320,9 +324,41 @@ object JournalGitHubSync {
         val dateIso = meta["date"].orEmpty().ifBlank {
             Regex("(\\d{4}-\\d{2}-\\d{2})").find(fileStem)?.groupValues?.get(1).orEmpty()
         }
-        val createdFromMeta = meta["created_at"]?.toLongOrNull()
+        val parsedYmd = Regex("""^(\d{4})-(\d{1,2})-(\d{1,2})$""").matchEntire(dateIso.trim())?.let { m ->
+            val y = m.groupValues[1].toIntOrNull()
+            val mo = m.groupValues[2].toIntOrNull()
+            val d = m.groupValues[3].toIntOrNull()
+            if (y != null && mo != null && d != null && mo in 1..12 && d in 1..31) Triple(y, mo, d) else null
+        }
+        val createdFromMeta = meta["created_at"]?.toLongOrNull()?.takeIf { it > 0L }
         val createdEpoch = when {
-            createdFromMeta != null && createdFromMeta > 0L -> createdFromMeta
+            parsedYmd != null -> {
+                val (y, mo, d) = parsedYmd
+                val metaMatchesYmd = createdFromMeta != null && Calendar.getInstance().run {
+                    timeInMillis = createdFromMeta
+                    get(Calendar.YEAR) == y && get(Calendar.MONTH) + 1 == mo && get(Calendar.DAY_OF_MONTH) == d
+                }
+                if (metaMatchesYmd) {
+                    createdFromMeta!!
+                } else {
+                    // Preserve time-of-day from created_at if present, but honor explicit YAML `date:`
+                    val baseTime = createdFromMeta ?: existingEntry?.createdAtEpochMs
+                    Calendar.getInstance().apply {
+                        if (baseTime != null && baseTime > 0L) {
+                            timeInMillis = baseTime
+                        } else {
+                            set(Calendar.HOUR_OF_DAY, 12)
+                            set(Calendar.MINUTE, 0)
+                            set(Calendar.SECOND, 0)
+                            set(Calendar.MILLISECOND, 0)
+                        }
+                        set(Calendar.YEAR, y)
+                        set(Calendar.MONTH, mo - 1)
+                        set(Calendar.DAY_OF_MONTH, d)
+                    }.timeInMillis
+                }
+            }
+            createdFromMeta != null -> createdFromMeta
             dateIso.isNotBlank() -> JournalImportParser.parseDateIsoToEpoch(dateIso) ?: System.currentTimeMillis()
             existingEntry != null -> existingEntry.createdAtEpochMs
             else -> System.currentTimeMillis()
@@ -331,6 +367,10 @@ object JournalGitHubSync {
             ?: System.currentTimeMillis()
 
         val cal = Calendar.getInstance().apply { timeInMillis = createdEpoch }
+        val finalYear = parsedYmd?.first ?: cal.get(Calendar.YEAR)
+        val finalMonth = parsedYmd?.second ?: (cal.get(Calendar.MONTH) + 1)
+        val finalDay = parsedYmd?.third ?: cal.get(Calendar.DAY_OF_MONTH)
+
         val mood = meta["mood"]?.let { raw ->
             JournalMood.entries.firstOrNull {
                 it.name.equals(raw, ignoreCase = true) || it.label.equals(raw, ignoreCase = true)
@@ -342,6 +382,7 @@ object JournalGitHubSync {
         val location = meta["location"].orEmpty()
         val weather = meta["weather"].orEmpty()
         val circumstances = meta["circumstances"].orEmpty()
+        val promptUsed = meta["prompt"].orEmpty().ifBlank { existingEntry?.promptUsed.orEmpty() }
         val sourceApp = meta["source"].orEmpty().ifBlank { existingEntry?.sourceApp ?: "Light Journal" }
 
         return JournalEntry(
@@ -349,12 +390,12 @@ object JournalGitHubSync {
             externalId = extId,
             createdAtEpochMs = createdEpoch,
             updatedAtEpochMs = updatedEpoch,
-            year = cal.get(Calendar.YEAR),
-            month = cal.get(Calendar.MONTH) + 1,
-            dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
+            year = finalYear,
+            month = finalMonth,
+            dayOfMonth = finalDay,
             title = title,
             body = cleanBody,
-            promptUsed = existingEntry?.promptUsed.orEmpty(),
+            promptUsed = promptUsed,
             mood = mood,
             tags = tags,
             locationName = location,
@@ -436,19 +477,24 @@ object JournalGitHubSync {
                         val localPair = localByPath[relPath]
                         val localSha = localShas[relPath]
                         val prev = tracked[relPath]
-                        val lastSyncedSha = prev?.blobSha
+                        val lastRemoteSha = prev?.blobSha
+                        val lastLocalSha = prev?.localBlobSha?.ifBlank { prev.blobSha }
                         val remoteFullPath = "$prefix$relPath"
 
                         when {
                             // Identical on both sides
                             remoteSha != null && localPair != null && localSha == remoteSha -> {
-                                tracked[relPath] = TrackedJournalFile(remoteSha, localPair.first.externalId)
+                                tracked[relPath] = TrackedJournalFile(
+                                    blobSha = remoteSha,
+                                    externalId = localPair.first.externalId,
+                                    localBlobSha = localSha,
+                                )
                                 manifestDirty = true
                             }
 
                             // Only on remote
                             remoteSha != null && localPair == null -> {
-                                if (lastSyncedSha != null && lastSyncedSha == remoteSha) {
+                                if (lastRemoteSha != null && lastRemoteSha == remoteSha) {
                                     // User deleted locally since last sync -> delete remotely
                                     deleteRemoteFile(repoSlug, remoteFullPath, remoteSha, branch, token)
                                     tracked.remove(relPath)
@@ -467,10 +513,13 @@ object JournalGitHubSync {
                                     }
                                     repository.upsertSyncedEntry(toSave, syncMirror = false)
                                     localModified = true
-                                    val canonicalBytes = formatEntryMarkdown(toSave, toSave.externalId).toByteArray(Charsets.UTF_8)
+                                    val canonicalSha = gitBlobSha(
+                                        formatEntryMarkdown(toSave, toSave.externalId).toByteArray(Charsets.UTF_8),
+                                    )
                                     tracked[relPath] = TrackedJournalFile(
-                                        blobSha = if (gitBlobSha(canonicalBytes) != remoteSha) remoteSha else gitBlobSha(bytes),
+                                        blobSha = remoteSha,
                                         externalId = toSave.externalId,
+                                        localBlobSha = canonicalSha,
                                     )
                                     manifestDirty = true
                                     pulled++
@@ -479,7 +528,7 @@ object JournalGitHubSync {
 
                             // Only on local
                             remoteSha == null && localPair != null -> {
-                                if (lastSyncedSha != null && lastSyncedSha == localSha) {
+                                if (lastLocalSha != null && lastLocalSha == localSha) {
                                     // Deleted remotely since last sync -> delete locally
                                     repository.deleteEntry(
                                         entryId = localPair.first.id,
@@ -500,9 +549,11 @@ object JournalGitHubSync {
                                         branch = branch,
                                         token = token,
                                     )
+                                    val resolvedSha = newSha.ifEmpty { localSha!! }
                                     tracked[relPath] = TrackedJournalFile(
-                                        blobSha = newSha.ifEmpty { localSha!! },
+                                        blobSha = resolvedSha,
                                         externalId = localPair.first.externalId,
+                                        localBlobSha = localSha!!,
                                     )
                                     manifestDirty = true
                                     pushed++
@@ -511,8 +562,13 @@ object JournalGitHubSync {
 
                             // Both exist and differ
                             remoteSha != null && localPair != null -> {
+                                val localUnchanged = lastLocalSha != null && lastLocalSha == localSha
+                                val remoteUnchanged = lastRemoteSha != null && lastRemoteSha == remoteSha
                                 when {
-                                    lastSyncedSha == localSha -> {
+                                    localUnchanged && remoteUnchanged -> {
+                                        // Neither side changed since last sync (only formatting differed)
+                                    }
+                                    localUnchanged -> {
                                         // Only remote changed -> pull & update local entry
                                         val bytes = downloadRemoteFile(repoSlug, remoteFullPath, branch, token)
                                         val updated = parseEntryMarkdown(
@@ -522,11 +578,18 @@ object JournalGitHubSync {
                                         )
                                         repository.upsertSyncedEntry(updated, syncMirror = false)
                                         localModified = true
-                                        tracked[relPath] = TrackedJournalFile(remoteSha, updated.externalId)
+                                        val canonicalSha = gitBlobSha(
+                                            formatEntryMarkdown(updated, updated.externalId).toByteArray(Charsets.UTF_8),
+                                        )
+                                        tracked[relPath] = TrackedJournalFile(
+                                            blobSha = remoteSha,
+                                            externalId = updated.externalId,
+                                            localBlobSha = canonicalSha,
+                                        )
                                         manifestDirty = true
                                         pulled++
                                     }
-                                    lastSyncedSha == remoteSha -> {
+                                    remoteUnchanged -> {
                                         // Only local changed -> push to GitHub
                                         val newSha = uploadRemoteFileWithRetry(
                                             repoSlug = repoSlug,
@@ -539,6 +602,7 @@ object JournalGitHubSync {
                                         tracked[relPath] = TrackedJournalFile(
                                             blobSha = newSha.ifEmpty { localSha!! },
                                             externalId = localPair.first.externalId,
+                                            localBlobSha = localSha!!,
                                         )
                                         manifestDirty = true
                                         pushed++
@@ -565,6 +629,7 @@ object JournalGitHubSync {
                                         tracked[relPath] = TrackedJournalFile(
                                             blobSha = newSha.ifEmpty { localSha!! },
                                             externalId = localPair.first.externalId,
+                                            localBlobSha = localSha!!,
                                         )
                                         manifestDirty = true
                                         conflicts++
@@ -624,7 +689,16 @@ object JournalGitHubSync {
 
     private fun saveManifest(file: File, manifest: JournalSyncManifest) {
         file.parentFile?.mkdirs()
-        file.writeText(json.encodeToString(manifest), Charsets.UTF_8)
+        val tmp = File(file.parentFile, ".${file.name}.tmp")
+        try {
+            tmp.writeText(json.encodeToString(manifest), Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
     }
 
     private fun fetchRemoteMarkdownTree(
