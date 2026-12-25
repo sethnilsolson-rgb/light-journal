@@ -6,14 +6,13 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -33,14 +32,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
-import com.setholson.journal.data.ALERT_ID_JOURNAL
-import com.setholson.journal.data.ALERT_ID_MEDITATION
 import com.setholson.journal.data.JournalEntryPoint
 import com.setholson.journal.data.JournalGitHubSync
 import com.setholson.journal.data.JournalPrompts
@@ -207,8 +205,6 @@ class HomeViewModel(
 
     private var usbListenerStarted = false
 
-    private var alertListenerStarted = false
-
     private var autoSyncRunning = false
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
@@ -217,10 +213,7 @@ class HomeViewModel(
             appliedDefaultOledDark = true
             LightThemeController.setDarkTheme()
         }
-        val arrivedAlert = JournalEntryPoint.consumeIncomingAlert()
-        if (arrivedAlert == null) {
-            ReminderAlarmController.stopAlarm(lightContext.notifications)
-        }
+        ReminderAlarmController.stopAlarm(lightContext.notifications)
         PhotoTranscriptionQueue.ensureLoaded(repository)
         if (!usbListenerStarted) {
             usbListenerStarted = true
@@ -232,57 +225,16 @@ class HomeViewModel(
                 }
             }
         }
-        if (!alertListenerStarted) {
-            alertListenerStarted = true
-            viewModelScope.launch {
-                JournalEntryPoint.incomingAlert.collect { incoming ->
-                    if (incoming != null) {
-                        JournalEntryPoint.consumeIncomingAlert()?.let { alert ->
-                            refresh(arrivedAlert = alert)
-                        }
-                    }
-                }
-            }
-        }
-        refresh(arrivedAlert = arrivedAlert)
+        refresh()
     }
 
-    private suspend fun applyArrivedAlert(alert: com.thelightphone.sdk.LightAlert): JournalSettings {
-        val todayIso = JournalRepository.dateIsoOf()
-        val cur = repository.getSettings()
-        val kind = if (alert.id == ALERT_ID_MEDITATION) "meditation" else "journal"
-        val updated = cur.copy(
-            lastJournalReminderDate = if (alert.id == ALERT_ID_JOURNAL) todayIso else cur.lastJournalReminderDate,
-            lastMeditationReminderDate = if (alert.id == ALERT_ID_MEDITATION) todayIso else cur.lastMeditationReminderDate,
-            lastReminderBannerTitle = alert.title.ifBlank {
-                if (kind == "meditation") "Time to Meditate" else "Time to Journal"
-            },
-            lastReminderBannerBody = alert.text,
-            lastReminderBannerKind = kind,
-        )
-        _settings.value = updated
-        repository.saveSettings(updated)
-        // Immediately arm tomorrow's exact alert without touching today's active notification
-        JournalReminderScheduler.sync(lightContext, updated, forceUpdate = true)
-        if (updated.meditationChimeSound || updated.meditationVibrate) {
-            ReminderAlarmController.triggerReminderAlert(
-                filesDir = lightContext.filesDir,
-                playChime = updated.meditationChimeSound,
-                vibrate = updated.meditationVibrate,
-                notifications = null,
-            )
-        }
-        return updated
-    }
-
-    fun refresh(arrivedAlert: com.thelightphone.sdk.LightAlert? = null) {
+    fun refresh() {
         viewModelScope.launch {
-            val alertSettings = if (arrivedAlert != null) applyArrivedAlert(arrivedAlert) else null
             JournalUsbSync.syncWithDashboard(repository)
             val loadedEntries = repository.getAllEntries()
             _entries.value = loadedEntries
             _onThisDay.value = repository.getOnThisDayEntries()
-            val s = alertSettings ?: repository.getSettings()
+            val s = repository.getSettings()
             _settings.value = s
             _stats.value = repository.getStats()
             _weeklySummary.value = if (s.weeklySummaryEnabled && loadedEntries.isNotEmpty()) {
@@ -291,9 +243,7 @@ class HomeViewModel(
             } else {
                 null
             }
-            if (arrivedAlert == null) {
-                JournalReminderScheduler.sync(lightContext, s)
-            }
+            JournalReminderScheduler.sync(lightContext, s)
             val hasUnsyncedLegacyEntries = loadedEntries.any { it.externalId.isBlank() }
             if (!autoSyncRunning &&
                 s.githubAutoSync &&
@@ -331,7 +281,6 @@ class HomeViewModel(
 
     fun dismissReminderBanner() {
         ReminderAlarmController.stopAlarm(lightContext.notifications)
-        JournalEntryPoint.dismissActiveAlerts()
         viewModelScope.launch {
             val cleared = _settings.value.copy(
                 lastReminderBannerTitle = "",
@@ -727,7 +676,7 @@ class HomeScreen(
 
         val homeScrollState = rememberScrollState()
         val coroutineScope = rememberCoroutineScope()
-        val density = LocalDensity.current
+        var allEntriesAnchorY by remember { mutableIntStateOf(0) }
         var selectedHomeTag by remember { mutableStateOf<String?>(null) }
         var filterOnThisDay by remember { mutableStateOf(false) }
 
@@ -825,359 +774,372 @@ class HomeScreen(
                     )
                 }
 
-                BoxWithConstraints(
+                val hasEntriesBelow = entries.isNotEmpty()
+                val showScrollCue by remember {
+                    derivedStateOf {
+                        allEntriesAnchorY <= 0 || homeScrollState.value < allEntriesAnchorY / 2
+                    }
+                }
+                val showWeeklyRow = settings.weeklySummaryEnabled && weeklySummary != null
+                val rowVertPad = 13.dp
+                val visibleTopSlots = remember(topSlots, entries) {
+                    if (entries.isEmpty()) {
+                        topSlots.take(1)
+                    } else {
+                        topSlots.filter { it.entry != null }
+                    }
+                }
+                val hasPinnedPreviousYear = visibleTopSlots.any { it.isPreviousYear }
+
+                Column(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
+                        .fillMaxWidth()
+                        .verticalScroll(homeScrollState),
                 ) {
-                    val hasEntriesBelow = entries.isNotEmpty()
-                    val peekHeight = if (hasEntriesBelow) 40.dp else 0.dp
-                    val aboveFoldHeight = (maxHeight - peekHeight).coerceAtLeast(260.dp)
-                    val scrollToEntriesPx = with(density) { aboveFoldHeight.roundToPx() }
-                    val showScrollCue by remember(scrollToEntriesPx) {
-                        derivedStateOf { homeScrollState.value < scrollToEntriesPx / 2 }
+                    // ROW 1: Voice & Write equal dark-outlined buttons
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = sidePad, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        HomeActionButton(
+                            label = "Voice",
+                            onClick = {
+                                navigateTo(screenFactory = { act ->
+                                    EntryEditorScreen(
+                                        act,
+                                        entryId = null,
+                                        initialPrompt = null,
+                                        startWithVoiceRecorder = true,
+                                    )
+                                })
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        HomeActionButton(
+                            label = "Write",
+                            onClick = {
+                                navigateTo(screenFactory = { act ->
+                                    EntryEditorScreen(act, entryId = null, initialPrompt = null)
+                                })
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
                     }
 
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(homeScrollState, enabled = hasEntriesBelow),
-                    ) {
-                        val showWeeklyRow = settings.weeklySummaryEnabled && weeklySummary != null
-                        val rowVertPad = if (showWeeklyRow || settings.showStatsOnHome) 6.dp else 8.dp
-
-                        // Top Screen (exact height = aboveFoldHeight: quick capture + daily routines + top 3 entries)
-                        Column(
+                    // Optional calm 1-line Home Stats strip (when toggled ON in Settings)
+                    if (settings.showStatsOnHome) {
+                        val statLine = buildList {
+                            add("${stats.totalEntries} ${if (stats.totalEntries == 1) "entry" else "entries"}")
+                            if (stats.currentStreakDays > 0) {
+                                add("${stats.currentStreakDays}d streak")
+                            } else if (stats.longestStreakDays > 0) {
+                                add("best ${stats.longestStreakDays}d")
+                            }
+                            if (stats.totalMeditationMinutes > 0) {
+                                add("${stats.totalMeditationMinutes}m calm")
+                            }
+                        }.joinToString(" · ")
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(aboveFoldHeight),
+                                .padding(horizontal = sidePad)
+                                .lightClickable {
+                                    navigateTo(screenFactory = { act -> SettingsScreen(act) })
+                                }
+                                .padding(top = 2.dp, bottom = 10.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            // ROW 1: Voice & Write equal dark-outlined buttons
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = sidePad, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                HomeActionButton(
-                                    label = "Voice",
-                                    onClick = {
-                                        navigateTo(screenFactory = { act ->
-                                            EntryEditorScreen(
-                                                act,
-                                                entryId = null,
-                                                initialPrompt = null,
-                                                startWithVoiceRecorder = true,
-                                            )
-                                        })
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                                HomeActionButton(
-                                    label = "Write",
-                                    onClick = {
-                                        navigateTo(screenFactory = { act ->
-                                            EntryEditorScreen(act, entryId = null, initialPrompt = null)
-                                        })
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-
-                            // Optional calm 1-line Home Stats strip (when toggled ON in Settings)
-                            if (settings.showStatsOnHome) {
-                                val statLine = buildList {
-                                    add("${stats.totalEntries} ${if (stats.totalEntries == 1) "entry" else "entries"}")
-                                    if (stats.currentStreakDays > 0) {
-                                        add("${stats.currentStreakDays}d streak")
-                                    } else if (stats.longestStreakDays > 0) {
-                                        add("best ${stats.longestStreakDays}d")
-                                    }
-                                    if (stats.totalMeditationMinutes > 0) {
-                                        add("${stats.totalMeditationMinutes}m calm")
-                                    }
-                                }.joinToString(" · ")
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = sidePad)
-                                        .lightClickable {
-                                            navigateTo(screenFactory = { act -> SettingsScreen(act) })
-                                        }
-                                        .padding(top = 1.dp, bottom = 4.dp),
-                                    horizontalArrangement = Arrangement.Center,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    LightText(
-                                        text = statLine,
-                                        variant = LightTextVariant.Superfine,
-                                        lighten = true,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            } else {
-                                Spacer(modifier = Modifier.height(4.dp))
-                            }
-                            HorizontalDivider(
-                                thickness = 0.5.dp,
-                                color = dividerColor,
-                                modifier = Modifier.padding(horizontal = sidePad),
+                            LightText(
+                                text = statLine,
+                                variant = LightTextVariant.Superfine,
+                                lighten = true,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
+                        }
+                    } else {
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = dividerColor,
+                        modifier = Modifier.padding(horizontal = sidePad),
+                    )
 
-                            // ROW 2: Meditate
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = sidePad)
-                                    .lightClickable {
-                                        navigateTo(screenFactory = { act ->
-                                            WellnessScreen(act, initialTab = WellnessTab.MEDITATE)
-                                        })
-                                    }
-                                    .padding(vertical = rowVertPad),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                val leftLabel = if (medRunning) {
-                                    val m = medRemainingSec / 60
-                                    val s = medRemainingSec % 60
-                                    String.format(Locale.US, "Meditating · %d:%02d", m, s)
-                                } else {
-                                    "Meditate"
+                    // ROW 2: Meditate
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = sidePad)
+                            .lightClickable {
+                                navigateTo(screenFactory = { act ->
+                                    WellnessScreen(act, initialTab = WellnessTab.MEDITATE)
+                                })
+                            }
+                            .padding(vertical = rowVertPad),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        val leftLabel = if (medRunning) {
+                            val m = medRemainingSec / 60
+                            val s = medRemainingSec % 60
+                            String.format(Locale.US, "Meditating · %d:%02d", m, s)
+                        } else {
+                            "Meditate"
+                        }
+                        LightText(
+                            text = leftLabel,
+                            variant = LightTextVariant.Subheading,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        LightText(
+                            text = if (medRunning) "In progress" else routineSummary,
+                            variant = LightTextVariant.Superfine,
+                            lighten = true,
+                            maxLines = 1,
+                            modifier = Modifier.padding(start = 10.dp),
+                        )
+                    }
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = dividerColor,
+                        modifier = Modifier.padding(horizontal = sidePad),
+                    )
+
+                    // ROW 3: Import (also houses a right-side Review pill when photo transcriptions are pending)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = sidePad),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .lightClickable {
+                                    navigateTo(screenFactory = { act -> ImportExportScreen(act) })
                                 }
+                                .padding(vertical = rowVertPad),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            LightText(
+                                text = "Import",
+                                variant = LightTextVariant.Subheading,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (pendingTranscriptions.isEmpty()) {
                                 LightText(
-                                    text = leftLabel,
-                                    variant = LightTextVariant.Subheading,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                LightText(
-                                    text = if (medRunning) "In progress" else routineSummary,
+                                    text = "Photos · Backup",
                                     variant = LightTextVariant.Superfine,
                                     lighten = true,
                                     maxLines = 1,
                                     modifier = Modifier.padding(start = 10.dp),
                                 )
                             }
-                            HorizontalDivider(
-                                thickness = 0.5.dp,
-                                color = dividerColor,
-                                modifier = Modifier.padding(horizontal = sidePad),
-                            )
+                        }
+                        if (pendingTranscriptions.isNotEmpty()) {
+                            val totalPending = pendingTranscriptions.size
+                            val readyCount = pendingTranscriptions.count {
+                                it.status == PendingTranscriptionStatus.READY
+                            }
+                            val reviewText = if (transcribingQueueActive) {
+                                "Transcribing $readyCount/$totalPending"
+                            } else {
+                                "Review ($totalPending)"
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .padding(start = 8.dp)
+                                    .border(
+                                        width = 1.dp,
+                                        color = content.copy(alpha = 0.36f),
+                                        shape = RoundedCornerShape(5.dp),
+                                    )
+                                    .lightClickable {
+                                        navigateTo(screenFactory = { act -> TranscriptionReviewScreen(act) })
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                LightText(
+                                    text = reviewText,
+                                    variant = LightTextVariant.Superfine,
+                                    color = content,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = dividerColor,
+                        modifier = Modifier.padding(horizontal = sidePad),
+                    )
 
-                            // ROW 3: Import (also houses a right-side Review pill when photo transcriptions are pending)
-                            Row(
+                    // Optional ROW: Weekly Recap (opt-in via Settings, same generous rhythm)
+                    if (showWeeklyRow) {
+                        val ws = weeklySummary!!
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = sidePad)
+                                .lightClickable {
+                                    navigateTo(screenFactory = { act ->
+                                        WeeklySummaryScreen(act, initialWeekKey = ws.weekKey)
+                                    })
+                                }
+                                .padding(vertical = rowVertPad),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            LightText(
+                                text = "Weekly Recap",
+                                variant = LightTextVariant.Subheading,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            LightText(
+                                text = "${ws.rangeLabel} · ${ws.entryCount} ${if (ws.entryCount == 1) "entry" else "entries"}",
+                                variant = LightTextVariant.Superfine,
+                                lighten = true,
+                                maxLines = 1,
+                                modifier = Modifier.padding(start = 10.dp),
+                            )
+                        }
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = dividerColor,
+                            modifier = Modifier.padding(horizontal = sidePad),
+                        )
+                    }
+
+                    // Pinned Recent & On This Day section (uncompressed, naturally spaced)
+                    if (entries.isNotEmpty()) {
+                        LightText(
+                            text = if (hasPinnedPreviousYear) "ON THIS DAY & RECENT" else "RECENT",
+                            variant = LightTextVariant.Superfine,
+                            lighten = true,
+                            modifier = Modifier.padding(
+                                start = sidePad,
+                                end = sidePad,
+                                top = 16.dp,
+                                bottom = 4.dp,
+                            ),
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = sidePad),
+                    ) {
+                        visibleTopSlots.forEachIndexed { idx, slot ->
+                            HomeJournalSlotRow(
+                                slot = slot,
+                                slotIndex = idx,
+                                hasAnyEntries = entries.isNotEmpty(),
+                                currentYear = currentYear,
+                                shortDateFmt = shortDateFmt,
+                                prevYearDateFmt = prevYearDateFmt,
+                                onOpenEntry = { entryId ->
+                                    navigateTo(screenFactory = { act ->
+                                        EntryDetailScreen(act, entryId = entryId)
+                                    })
+                                },
+                                onSeeMorePreviousYears = {
+                                    navigateTo(screenFactory = { act ->
+                                        AllEntriesScreen(act, onlyOnThisDay = true)
+                                    })
+                                },
+                                onSeeMoreAllEntries = {
+                                    coroutineScope.launch {
+                                        homeScrollState.animateScrollTo(allEntriesAnchorY)
+                                    }
+                                },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = sidePad),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .lightClickable {
-                                            navigateTo(screenFactory = { act -> ImportExportScreen(act) })
-                                        }
-                                        .padding(vertical = rowVertPad),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    LightText(
-                                        text = "Import",
-                                        variant = LightTextVariant.Subheading,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (pendingTranscriptions.isEmpty()) {
-                                        LightText(
-                                            text = "Photos · Backup",
-                                            variant = LightTextVariant.Superfine,
-                                            lighten = true,
-                                            maxLines = 1,
-                                            modifier = Modifier.padding(start = 10.dp),
-                                        )
-                                    }
-                                }
-                                if (pendingTranscriptions.isNotEmpty()) {
-                                    val totalPending = pendingTranscriptions.size
-                                    val readyCount = pendingTranscriptions.count {
-                                        it.status == PendingTranscriptionStatus.READY
-                                    }
-                                    val reviewText = if (transcribingQueueActive) {
-                                        "Transcribing $readyCount/$totalPending"
-                                    } else {
-                                        "Review ($totalPending)"
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(start = 8.dp)
-                                            .border(
-                                                width = 1.dp,
-                                                color = content.copy(alpha = 0.36f),
-                                                shape = RoundedCornerShape(5.dp),
-                                            )
-                                            .lightClickable {
-                                                navigateTo(screenFactory = { act -> TranscriptionReviewScreen(act) })
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 5.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        LightText(
-                                            text = reviewText,
-                                            variant = LightTextVariant.Superfine,
-                                            color = content,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-                            }
-                            HorizontalDivider(
-                                thickness = 0.5.dp,
-                                color = dividerColor,
-                                modifier = Modifier.padding(horizontal = sidePad),
+                                    .heightIn(min = 60.dp)
+                                    .padding(vertical = 8.dp),
                             )
-
-                            // Optional ROW: Weekly Recap (opt-in via Settings, same calm minimalist rhythm)
-                            if (showWeeklyRow) {
-                                val ws = weeklySummary!!
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = sidePad)
-                                        .lightClickable {
-                                            navigateTo(screenFactory = { act ->
-                                                WeeklySummaryScreen(act, initialWeekKey = ws.weekKey)
-                                            })
-                                        }
-                                        .padding(vertical = rowVertPad),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    LightText(
-                                        text = "Weekly Recap",
-                                        variant = LightTextVariant.Subheading,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    LightText(
-                                        text = "${ws.rangeLabel} · ${ws.entryCount} ${if (ws.entryCount == 1) "entry" else "entries"}",
-                                        variant = LightTextVariant.Superfine,
-                                        lighten = true,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(start = 10.dp),
-                                    )
-                                }
+                            if (idx < visibleTopSlots.lastIndex) {
                                 HorizontalDivider(
                                     thickness = 0.5.dp,
                                     color = dividerColor,
-                                    modifier = Modifier.padding(horizontal = sidePad),
                                 )
                             }
-
-                            // ROWS 4–6: 3 roomy pinned entry slots (On This Day + most recent)
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth()
-                                    .padding(horizontal = sidePad),
-                            ) {
-                                topSlots.forEachIndexed { idx, slot ->
-                                    HomeJournalSlotRow(
-                                        slot = slot,
-                                        slotIndex = idx,
-                                        hasAnyEntries = entries.isNotEmpty(),
-                                        currentYear = currentYear,
-                                        shortDateFmt = shortDateFmt,
-                                        prevYearDateFmt = prevYearDateFmt,
-                                        onOpenEntry = { entryId ->
-                                            navigateTo(screenFactory = { act ->
-                                                EntryDetailScreen(act, entryId = entryId)
-                                            })
-                                        },
-                                        onSeeMorePreviousYears = {
-                                            navigateTo(screenFactory = { act ->
-                                                AllEntriesScreen(act, onlyOnThisDay = true)
-                                            })
-                                        },
-                                        onSeeMoreAllEntries = {
-                                            coroutineScope.launch {
-                                                homeScrollState.animateScrollTo(scrollToEntriesPx)
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxWidth(),
-                                    )
-                                    if (idx < topSlots.lastIndex) {
-                                        HorizontalDivider(
-                                            thickness = 0.5.dp,
-                                            color = dividerColor,
-                                        )
-                                    }
-                                }
-                            }
                         }
+                    }
 
-                        // Subtle Peek Divider & Direct Scrollable Entries Archive
-                        if (hasEntriesBelow) {
-                            HorizontalDivider(
-                                thickness = 1.dp,
-                                color = content.copy(alpha = 0.32f),
-                                modifier = Modifier.padding(horizontal = sidePad),
-                            )
+                    // Subtle Divider & Direct Scrollable Entries Archive
+                    if (hasEntriesBelow) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        HorizontalDivider(
+                            thickness = 1.dp,
+                            color = content.copy(alpha = 0.32f),
+                            modifier = Modifier
+                                .padding(horizontal = sidePad)
+                                .onGloballyPositioned { coords ->
+                                    allEntriesAnchorY = coords.positionInParent().y.toInt().coerceAtLeast(0)
+                                },
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = sidePad, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
                             Row(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(peekHeight)
-                                    .padding(horizontal = sidePad),
+                                    .weight(1f)
+                                    .lightClickable {
+                                        coroutineScope.launch {
+                                            homeScrollState.animateScrollTo(allEntriesAnchorY)
+                                        }
+                                    }
+                                    .padding(vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight()
-                                        .lightClickable {
-                                            coroutineScope.launch {
-                                                homeScrollState.animateScrollTo(scrollToEntriesPx)
-                                            }
-                                        },
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
+                                LightText(
+                                    text = "ALL ENTRIES (${entries.size})",
+                                    variant = LightTextVariant.Superfine,
+                                    lighten = true,
+                                )
+                                if (showScrollCue) {
                                     LightText(
-                                        text = "ALL ENTRIES (${entries.size})",
+                                        text = " ↓",
                                         variant = LightTextVariant.Superfine,
                                         lighten = true,
                                     )
-                                    if (showScrollCue) {
-                                        LightText(
-                                            text = " ↓",
-                                            variant = LightTextVariant.Superfine,
-                                            lighten = true,
-                                        )
-                                    }
                                 }
-                                LightText(
-                                    text = "By Month ›",
-                                    variant = LightTextVariant.Superfine,
-                                    color = content.copy(alpha = 0.85f),
-                                    modifier = Modifier
-                                        .lightClickable {
-                                            navigateTo(screenFactory = { act ->
-                                                AllEntriesScreen(
-                                                    act,
-                                                    onlyOnThisDay = false,
-                                                    initialMode = ArchiveBrowseMode.BY_MONTH,
-                                                )
-                                            })
-                                        }
-                                        .padding(vertical = 8.dp, horizontal = 4.dp),
-                                )
                             }
+                            LightText(
+                                text = "By Month ›",
+                                variant = LightTextVariant.Superfine,
+                                color = content.copy(alpha = 0.85f),
+                                modifier = Modifier
+                                    .lightClickable {
+                                        navigateTo(screenFactory = { act ->
+                                            AllEntriesScreen(
+                                                act,
+                                                onlyOnThisDay = false,
+                                                initialMode = ArchiveBrowseMode.BY_MONTH,
+                                            )
+                                        })
+                                    }
+                                    .padding(vertical = 4.dp, horizontal = 4.dp),
+                            )
+                        }
 
                             // Optional compact filter chips when tags or On This Day memories exist
                             if (usedTags.isNotEmpty() || onThisDay.isNotEmpty()) {
@@ -1317,7 +1279,6 @@ class HomeScreen(
                                 Spacer(modifier = Modifier.height(20.dp))
                             }
                         }
-                    }
                 }
             }
 
@@ -1665,8 +1626,9 @@ private fun HomeJournalSlotRow(
                 slot.seeMoreKind == HomeSlotSeeMoreKind.ALL_ENTRIES -> {
                     Row(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .lightClickable(onClick = onSeeMoreAllEntries),
+                            .fillMaxWidth()
+                            .lightClickable(onClick = onSeeMoreAllEntries)
+                            .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -1728,8 +1690,8 @@ private fun HomeJournalSlotRow(
         Row(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxHeight()
-                .lightClickable { onOpenEntry(entry.id) },
+                .lightClickable { onOpenEntry(entry.id) }
+                .padding(vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (slot.isPreviousYear) {
@@ -1843,14 +1805,14 @@ private fun HomeActionButton(
     val bg = LightThemeTokens.colors.background
     Box(
         modifier = modifier
-            .background(bg, RoundedCornerShape(5.dp))
+            .background(bg, RoundedCornerShape(6.dp))
             .border(
                 width = 1.dp,
                 color = content.copy(alpha = 0.42f),
-                shape = RoundedCornerShape(5.dp),
+                shape = RoundedCornerShape(6.dp),
             )
             .lightClickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 11.dp),
         contentAlignment = Alignment.Center,
     ) {
         LightText(

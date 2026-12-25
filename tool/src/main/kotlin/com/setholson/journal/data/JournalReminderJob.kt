@@ -188,69 +188,23 @@ fun computeNextReminderTriggerMillis(
 
 object JournalReminderScheduler {
     /**
-     * Schedules exact daily alerts via Light SDK's `LightNotifications.schedule` (`AlarmManager`
-     * + `LightAlertReceiver` boot restore) so there is ZERO 15-minute background polling while
-     * idle. Falls back gracefully to WorkManager only if exact alerts are unavailable.
+     * Schedules non-intrusive background daily reminders via [LightWork.enqueuePeriodic].
+     *
+     * Deliberately does NOT use Light SDK `notifications.schedule` (`capabilities = ["alerts"]`)
+     * because LightOS system alerts forcibly wake the screen and launch the tool into the
+     * foreground (and re-open it on every lock until dismissed). Instead, [journalReminderJobHandler]
+     * posts a standard LightOS notification + optional gentle chime/buzz while leaving the user's
+     * current screen untouched.
      */
     suspend fun sync(
         lightContext: SealedLightContext,
         settings: JournalSettings,
         forceUpdate: Boolean = false,
     ) {
-        val notifications = lightContext.notifications
-        val canUseExactAlerts = runCatching { notifications.canScheduleExactAlerts() }.getOrDefault(false)
+        // Clear any leftover v2.5.0 scheduled foreground alerts on upgrade so they never fire
+        runCatching { lightContext.notifications.cancel(ALERT_ID_JOURNAL) }
+        runCatching { lightContext.notifications.cancel(ALERT_ID_MEDITATION) }
 
-        if (canUseExactAlerts) {
-            // Stop legacy 15-minute WorkManager polling completely (zero periodic battery drain)
-            runCatching { LightWork.cancel(lightContext, JOURNAL_REMINDER_JOB_KEY) }
-
-            if (settings.journalReminderEnabled) {
-                val triggerMs = computeNextReminderTriggerMillis(
-                    hour24 = settings.journalReminderHour,
-                    minute = settings.journalReminderMinute,
-                    lastFiredDateIso = settings.lastJournalReminderDate,
-                )
-                val targetCal = Calendar.getInstance().apply { timeInMillis = triggerMs }
-                val prompt = JournalPrompts.promptForDate(
-                    targetCal.get(Calendar.YEAR),
-                    targetCal.get(Calendar.MONTH) + 1,
-                    targetCal.get(Calendar.DAY_OF_MONTH),
-                )
-                val clock = formatReminderClock(settings.journalReminderHour, settings.journalReminderMinute)
-                runCatching {
-                    notifications.schedule(
-                        id = ALERT_ID_JOURNAL,
-                        triggerAtMillis = triggerMs,
-                        title = "Time to Journal",
-                        text = "$clock · ${prompt.text}",
-                    )
-                }
-            } else {
-                runCatching { notifications.cancel(ALERT_ID_JOURNAL) }
-            }
-
-            if (settings.meditationReminderEnabled) {
-                val triggerMs = computeNextReminderTriggerMillis(
-                    hour24 = settings.meditationReminderHour,
-                    minute = settings.meditationReminderMinute,
-                    lastFiredDateIso = settings.lastMeditationReminderDate,
-                )
-                val clock = formatReminderClock(settings.meditationReminderHour, settings.meditationReminderMinute)
-                runCatching {
-                    notifications.schedule(
-                        id = ALERT_ID_MEDITATION,
-                        triggerAtMillis = triggerMs,
-                        title = "Time to Meditate",
-                        text = "$clock · Take a few quiet minutes to breathe or meditate.",
-                    )
-                }
-            } else {
-                runCatching { notifications.cancel(ALERT_ID_MEDITATION) }
-            }
-            return
-        }
-
-        // Fallback if exact alerts are not permitted on a non-LightOS environment
         if (settings.journalReminderEnabled || settings.meditationReminderEnabled) {
             if (!forceUpdate) {
                 val state = runCatching {

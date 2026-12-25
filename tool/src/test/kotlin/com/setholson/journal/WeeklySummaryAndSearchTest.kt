@@ -178,4 +178,19 @@ class WeeklySummaryAndSearchTest {
         assertEquals(18, reparsed.dayOfMonth)
         assertEquals("What brought you peace today?", reparsed.promptUsed)
     }
+
+    @Test
+    fun lightToolTomlDoesNotEnableForegroundTakeoverAlertsCapability() {
+        val candidates = listOf(
+            java.io.File("lighttool.toml"),
+            java.io.File("tool/lighttool.toml"),
+        )
+        val tomlFile = candidates.firstOrNull { it.exists() }
+        assertNotNull("lighttool.toml must exist", tomlFile)
+        val text = tomlFile!!.readText()
+        assertFalse(
+            "Journal must not declare capabilities = [\"alerts\"] so reminders never hijack the foreground screen",
+            text.contains("\"alerts\""),
+        )
+    }
 }
