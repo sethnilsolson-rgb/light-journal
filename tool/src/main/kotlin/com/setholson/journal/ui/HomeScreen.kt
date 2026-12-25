@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -33,7 +34,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,6 +74,7 @@ import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
 import com.thelightphone.sdk.ui.LightThemeTokens
 import com.thelightphone.sdk.ui.LightTopBarCenter
+import com.thelightphone.sdk.ui.designVerticalPxToDp
 import com.thelightphone.sdk.ui.designVerticalPxToSp
 import com.thelightphone.sdk.ui.gridUnitsAsDp
 import com.thelightphone.sdk.ui.lightClickable
@@ -171,6 +175,76 @@ internal fun buildHomeEntrySlots(
         ),
     )
 
+    return slots
+}
+
+/**
+ * Computes how many uncompressed, full-height pinned entry rows fit cleanly
+ * above the fold without slicing any row across the bottom viewport edge.
+ *
+ * Returns 0 when even a single uncompressed entry row would clip at the fold
+ * (in which case all entries start cleanly right below the fold divider).
+ */
+internal fun computePinnedHomeSlotCount(
+    availableEntriesHeightDp: Float,
+    minSlotHeightDp: Float = 62f,
+    maxSlots: Int = 3,
+): Int {
+    if (availableEntriesHeightDp < minSlotHeightDp || maxSlots <= 0) return 0
+    var count = 0
+    for (candidate in 1..maxSlots) {
+        val needed = candidate * minSlotHeightDp + (candidate - 1) * 0.5f
+        if (needed <= availableEntriesHeightDp) {
+            count = candidate
+        } else {
+            break
+        }
+    }
+    return count
+}
+
+/**
+ * Selects up to [maxSlots] above-the-fold Home slots, prioritizing On This Day
+ * memories (and attaching the "See more / prev years" action on the last shown
+ * previous-year row when additional On This Day memories exist).
+ */
+internal fun selectAboveFoldHomeSlots(
+    allEntries: List<JournalEntry>,
+    onThisDay: List<JournalEntry>,
+    maxSlots: Int,
+): List<HomeEntrySlot> {
+    if (maxSlots <= 0) return emptyList()
+    if (allEntries.isEmpty()) {
+        return listOf(HomeEntrySlot(entry = null))
+    }
+    val prevLimit = minOf(2, maxSlots)
+    val prevShown = onThisDay.take(prevLimit)
+    val prevShownIds = prevShown.map { it.id }.toSet()
+    val recentPool = allEntries.filterNot { it.id in prevShownIds }
+    val hasMorePrevYears = onThisDay.size > prevShown.size
+
+    val slots = ArrayList<HomeEntrySlot>(maxSlots)
+    prevShown.forEachIndexed { idx, prevEntry ->
+        val showPrevMore = hasMorePrevYears && idx == prevShown.lastIndex
+        slots.add(
+            HomeEntrySlot(
+                entry = prevEntry,
+                isPreviousYear = true,
+                seeMoreKind = if (showPrevMore) HomeSlotSeeMoreKind.PREVIOUS_YEARS else HomeSlotSeeMoreKind.NONE,
+                totalCountForSeeMore = if (showPrevMore) onThisDay.size else 0,
+            ),
+        )
+    }
+    var recentCursor = 0
+    while (slots.size < maxSlots) {
+        val next = recentPool.getOrNull(recentCursor++) ?: break
+        slots.add(
+            HomeEntrySlot(
+                entry = next,
+                isPreviousYear = false,
+            ),
+        )
+    }
     return slots
 }
 
@@ -405,8 +479,6 @@ class HomeScreen(
             breathCycles = if (routinePattern != null) settings.customBreathCycles else 0,
             meditationMinutes = settings.customMeditationMinutes,
         )
-
-        val homeSlots = buildHomeEntrySlots(allEntries = entries, onThisDay = onThisDay)
 
         // Triple-click Wheel Mode with stepped Meditation Wizard (Pattern -> Cycles -> Minutes -> Active Session)
         val wheelModeActive by WheelModeSession.active.collectAsState()
@@ -691,20 +763,8 @@ class HomeScreen(
                 .sortedByDescending { it.value }
                 .map { it.key }
         }
-
-        // Pin 3 roomy entry slots above the fold (keeping On This Day highlights up top),
-        // and flow every remaining entry smoothly below the peek divider.
-        val topSlots = remember(homeSlots) { homeSlots.take(3) }
-        val pinnedEntryIds = remember(topSlots) { topSlots.mapNotNull { it.entry?.id }.toSet() }
-        val belowFoldEntries = remember(entries, onThisDay, pinnedEntryIds, selectedHomeTag, filterOnThisDay) {
-            when {
-                filterOnThisDay -> onThisDay
-                selectedHomeTag != null -> entries.filter { e ->
-                    e.tags.any { it.equals(selectedHomeTag, ignoreCase = true) }
-                }
-                else -> entries.filterNot { it.id in pinnedEntryIds }
-            }
-        }
+        val density = LocalDensity.current
+        var measuredTopControlsPx by remember { mutableIntStateOf(0) }
 
         LightTheme(colors = themeColors) {
             val content = LightThemeTokens.colors.content
@@ -781,22 +841,100 @@ class HomeScreen(
                     }
                 }
                 val showWeeklyRow = settings.weeklySummaryEnabled && weeklySummary != null
-                val rowVertPad = 13.dp
-                val visibleTopSlots = remember(topSlots, entries) {
-                    if (entries.isEmpty()) {
-                        topSlots.take(1)
-                    } else {
-                        topSlots.filter { it.entry != null }
-                    }
-                }
-                val hasPinnedPreviousYear = visibleTopSlots.any { it.isPreviousYear }
+                val rowVertPad = 12.dp
+                val peekBarHeight = 39.dp
+                val minSlotHeightDp = maxOf(62f, (57f.designVerticalPxToDp() + 22.dp).value)
+                val recentHeaderReserveDp = (19.2f.designVerticalPxToDp() + 18.dp).value
 
-                Column(
+                BoxWithConstraints(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth()
-                        .verticalScroll(homeScrollState),
+                        .fillMaxWidth(),
                 ) {
+                    val aboveFoldMinHeight = if (hasEntriesBelow) {
+                        (maxHeight - peekBarHeight).coerceAtLeast(0.dp)
+                    } else {
+                        0.dp
+                    }
+                    val estimatedTopControlsDp = 159f +
+                        (if (settings.showStatsOnHome) 22f else 0f) +
+                        (if (showWeeklyRow) 50f else 0f)
+                    val topControlsHeightDp = if (measuredTopControlsPx > 0) {
+                        with(density) { measuredTopControlsPx.toDp().value }
+                    } else {
+                        estimatedTopControlsDp
+                    }
+                    val availableEntriesHeightDp = (
+                        aboveFoldMinHeight.value - topControlsHeightDp - recentHeaderReserveDp
+                        ).coerceAtLeast(0f)
+                    val pinnedSlotCount = if (entries.isEmpty()) {
+                        1
+                    } else {
+                        computePinnedHomeSlotCount(
+                            availableEntriesHeightDp = availableEntriesHeightDp,
+                            minSlotHeightDp = minSlotHeightDp,
+                            maxSlots = 3,
+                        )
+                    }
+                    val visibleTopSlots = remember(entries, onThisDay, pinnedSlotCount) {
+                        selectAboveFoldHomeSlots(
+                            allEntries = entries,
+                            onThisDay = onThisDay,
+                            maxSlots = pinnedSlotCount,
+                        )
+                    }
+                    val pinnedEntryIds = remember(visibleTopSlots) {
+                        visibleTopSlots.mapNotNull { it.entry?.id }.toSet()
+                    }
+                    val belowFoldEntries = remember(
+                        entries,
+                        onThisDay,
+                        pinnedEntryIds,
+                        selectedHomeTag,
+                        filterOnThisDay,
+                    ) {
+                        when {
+                            filterOnThisDay -> onThisDay
+                            selectedHomeTag != null -> entries.filter { e ->
+                                e.tags.any { it.equals(selectedHomeTag, ignoreCase = true) }
+                            }
+                            else -> entries.filterNot { it.id in pinnedEntryIds }
+                        }
+                    }
+                    val hasPinnedPreviousYear = visibleTopSlots.any { it.isPreviousYear }
+                    val slotMinHeight = if (
+                        entries.isNotEmpty() &&
+                        visibleTopSlots.isNotEmpty() &&
+                        visibleTopSlots.size == pinnedSlotCount
+                    ) {
+                        ((availableEntriesHeightDp - (pinnedSlotCount - 1) * 0.5f) / pinnedSlotCount)
+                            .coerceIn(minSlotHeightDp, 76f)
+                            .dp
+                    } else {
+                        minSlotHeightDp.dp
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(homeScrollState),
+                    ) {
+                        // Above-the-fold framing: spacious controls + only as many full,
+                        // uncompressed entry rows as fit cleanly without bottom clipping.
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = aboveFoldMinHeight),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onSizeChanged { size ->
+                                        if (size.height > 0 && size.height != measuredTopControlsPx) {
+                                            measuredTopControlsPx = size.height
+                                        }
+                                    },
+                            ) {
                     // ROW 1: Voice & Write equal dark-outlined buttons
                     Row(
                         modifier = Modifier
@@ -985,120 +1123,129 @@ class HomeScreen(
                         modifier = Modifier.padding(horizontal = sidePad),
                     )
 
-                    // Optional ROW: Weekly Recap (opt-in via Settings, same generous rhythm)
-                    if (showWeeklyRow) {
-                        val ws = weeklySummary!!
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = sidePad)
-                                .lightClickable {
-                                    navigateTo(screenFactory = { act ->
-                                        WeeklySummaryScreen(act, initialWeekKey = ws.weekKey)
-                                    })
+                            // Optional ROW: Weekly Recap (opt-in via Settings, same generous rhythm)
+                            if (showWeeklyRow) {
+                                val ws = weeklySummary!!
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = sidePad)
+                                        .lightClickable {
+                                            navigateTo(screenFactory = { act ->
+                                                WeeklySummaryScreen(act, initialWeekKey = ws.weekKey)
+                                            })
+                                        }
+                                        .padding(vertical = rowVertPad),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    LightText(
+                                        text = "Weekly Recap",
+                                        variant = LightTextVariant.Subheading,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    LightText(
+                                        text = "${ws.rangeLabel} · ${ws.entryCount} ${if (ws.entryCount == 1) "entry" else "entries"}",
+                                        variant = LightTextVariant.Superfine,
+                                        lighten = true,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(start = 10.dp),
+                                    )
                                 }
-                                .padding(vertical = rowVertPad),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            LightText(
-                                text = "Weekly Recap",
-                                variant = LightTextVariant.Subheading,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            LightText(
-                                text = "${ws.rangeLabel} · ${ws.entryCount} ${if (ws.entryCount == 1) "entry" else "entries"}",
-                                variant = LightTextVariant.Superfine,
-                                lighten = true,
-                                maxLines = 1,
-                                modifier = Modifier.padding(start = 10.dp),
-                            )
-                        }
-                        HorizontalDivider(
-                            thickness = 0.5.dp,
-                            color = dividerColor,
-                            modifier = Modifier.padding(horizontal = sidePad),
-                        )
-                    }
-
-                    // Pinned Recent & On This Day section (uncompressed, naturally spaced)
-                    if (entries.isNotEmpty()) {
-                        LightText(
-                            text = if (hasPinnedPreviousYear) "ON THIS DAY & RECENT" else "RECENT",
-                            variant = LightTextVariant.Superfine,
-                            lighten = true,
-                            modifier = Modifier.padding(
-                                start = sidePad,
-                                end = sidePad,
-                                top = 16.dp,
-                                bottom = 4.dp,
-                            ),
-                        )
-                    }
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = sidePad),
-                    ) {
-                        visibleTopSlots.forEachIndexed { idx, slot ->
-                            HomeJournalSlotRow(
-                                slot = slot,
-                                slotIndex = idx,
-                                hasAnyEntries = entries.isNotEmpty(),
-                                currentYear = currentYear,
-                                shortDateFmt = shortDateFmt,
-                                prevYearDateFmt = prevYearDateFmt,
-                                onOpenEntry = { entryId ->
-                                    navigateTo(screenFactory = { act ->
-                                        EntryDetailScreen(act, entryId = entryId)
-                                    })
-                                },
-                                onSeeMorePreviousYears = {
-                                    navigateTo(screenFactory = { act ->
-                                        AllEntriesScreen(act, onlyOnThisDay = true)
-                                    })
-                                },
-                                onSeeMoreAllEntries = {
-                                    coroutineScope.launch {
-                                        homeScrollState.animateScrollTo(allEntriesAnchorY)
-                                    }
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 60.dp)
-                                    .padding(vertical = 8.dp),
-                            )
-                            if (idx < visibleTopSlots.lastIndex) {
                                 HorizontalDivider(
                                     thickness = 0.5.dp,
                                     color = dividerColor,
+                                    modifier = Modifier.padding(horizontal = sidePad),
                                 )
                             }
-                        }
-                    }
+                            }
 
-                    // Subtle Divider & Direct Scrollable Entries Archive
-                    if (hasEntriesBelow) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        HorizontalDivider(
-                            thickness = 1.dp,
-                            color = content.copy(alpha = 0.32f),
-                            modifier = Modifier
-                                .padding(horizontal = sidePad)
-                                .onGloballyPositioned { coords ->
-                                    allEntriesAnchorY = coords.positionInParent().y.toInt().coerceAtLeast(0)
-                                },
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = sidePad, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
+                            // Pinned Recent & On This Day section (only full, uncompressed rows that fit above the fold)
+                            if (entries.isNotEmpty() && visibleTopSlots.isNotEmpty()) {
+                                val sectionTitle = when {
+                                    !hasPinnedPreviousYear -> "RECENT"
+                                    visibleTopSlots.all { it.isPreviousYear } -> "ON THIS DAY"
+                                    else -> "ON THIS DAY & RECENT"
+                                }
+                                LightText(
+                                    text = sectionTitle,
+                                    variant = LightTextVariant.Superfine,
+                                    lighten = true,
+                                    modifier = Modifier.padding(
+                                        start = sidePad,
+                                        end = sidePad,
+                                        top = 12.dp,
+                                        bottom = 2.dp,
+                                    ),
+                                )
+                            }
+
+                            if (visibleTopSlots.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = sidePad),
+                                ) {
+                                    visibleTopSlots.forEachIndexed { idx, slot ->
+                                        HomeJournalSlotRow(
+                                            slot = slot,
+                                            slotIndex = idx,
+                                            hasAnyEntries = entries.isNotEmpty(),
+                                            currentYear = currentYear,
+                                            shortDateFmt = shortDateFmt,
+                                            prevYearDateFmt = prevYearDateFmt,
+                                            onOpenEntry = { entryId ->
+                                                navigateTo(screenFactory = { act ->
+                                                    EntryDetailScreen(act, entryId = entryId)
+                                                })
+                                            },
+                                            onSeeMorePreviousYears = {
+                                                navigateTo(screenFactory = { act ->
+                                                    AllEntriesScreen(act, onlyOnThisDay = true)
+                                                })
+                                            },
+                                            onSeeMoreAllEntries = {
+                                                coroutineScope.launch {
+                                                    homeScrollState.animateScrollTo(allEntriesAnchorY)
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = slotMinHeight)
+                                                .padding(vertical = 8.dp),
+                                        )
+                                        if (idx < visibleTopSlots.lastIndex) {
+                                            HorizontalDivider(
+                                                thickness = 0.5.dp,
+                                                color = dividerColor,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Subtle Divider & Direct Scrollable Entries Archive
+                        if (hasEntriesBelow) {
+                            HorizontalDivider(
+                                thickness = 1.dp,
+                                color = content.copy(alpha = 0.32f),
+                                modifier = Modifier
+                                    .padding(horizontal = sidePad)
+                                    .onGloballyPositioned { coords ->
+                                        allEntriesAnchorY = coords.positionInParent().y.toInt().coerceAtLeast(0)
+                                    },
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(38.dp)
+                                    .padding(horizontal = sidePad),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
                             Row(
                                 modifier = Modifier
                                     .weight(1f)
@@ -1276,9 +1423,10 @@ class HomeScreen(
                                     }
                                 }
 
-                                Spacer(modifier = Modifier.height(20.dp))
+                                Spacer(modifier = Modifier.height(28.dp))
                             }
                         }
+                    }
                 }
             }
 
@@ -1564,7 +1712,7 @@ private fun ReminderHeaderBar(
                 LightText(
                     text = "● $title",
                     variant = LightTextVariant.Detail,
-                    lineHeight = 20f.designVerticalPxToSp(),
+                    lineHeight = 24f.designVerticalPxToSp(),
                     color = content,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1735,10 +1883,9 @@ private fun HomeJournalSlotRow(
                 LightText(
                     text = entryHeadline(entry),
                     variant = LightTextVariant.Subheading,
-                    lineHeight = 27f.designVerticalPxToSp(),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 1.dp),
+                    modifier = Modifier.padding(top = 2.dp),
                 )
             }
         }
@@ -1769,7 +1916,6 @@ private fun HomeJournalSlotRow(
                 LightText(
                     text = "See more",
                     variant = LightTextVariant.Detail,
-                    lineHeight = 19f.designVerticalPxToSp(),
                     color = content,
                     maxLines = 1,
                 )
@@ -1812,13 +1958,12 @@ private fun HomeActionButton(
                 shape = RoundedCornerShape(6.dp),
             )
             .lightClickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 11.dp),
+            .padding(horizontal = 8.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center,
     ) {
         LightText(
             text = label,
             variant = LightTextVariant.Detail,
-            lineHeight = 20f.designVerticalPxToSp(),
             color = content,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
